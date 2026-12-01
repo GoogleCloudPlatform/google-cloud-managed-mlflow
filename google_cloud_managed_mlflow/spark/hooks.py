@@ -185,9 +185,12 @@ def when_imported(fullname: str, callback: Callable[[types.ModuleType], None]) -
 
 
 def install_spark_hooks() -> None:
-    """Install lazy post-import hooks for MLflow PyFunc."""
+    """Install lazy post-import hooks for MLflow PyFunc and Spark."""
     try:
+        from google_cloud_managed_mlflow.spark.model_io import patch_mlflow_spark
+
         when_imported("mlflow.pyfunc", patch_pyfunc)
+        when_imported("mlflow.spark", patch_mlflow_spark)
     except Exception:
         _logger.debug("Failed to install Spark hooks", exc_info=True)
 
