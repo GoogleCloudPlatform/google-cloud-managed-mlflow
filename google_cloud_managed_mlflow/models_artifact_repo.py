@@ -150,6 +150,11 @@ class GcpModelsArtifactRepository(ModelsArtifactRepository):
         parse_gcp_uri(effective_tracking_uri)
         ensure_tracking_store_registered()
 
+        # Defense-in-depth: ensure Spark hooks install even on direct models:/ init.
+        from google_cloud_managed_mlflow.spark import install_spark_hooks
+
+        install_spark_hooks()
+
         ArtifactRepository.__init__(
             self,
             artifact_uri,
@@ -216,6 +221,11 @@ class GcpModelsArtifactRepository(ModelsArtifactRepository):
             )
 
             ensure_tracking_store_registered()
+
+        # Defense-in-depth: ensure Spark hooks install even on direct models:/ init.
+        from google_cloud_managed_mlflow.spark import install_spark_hooks
+
+        install_spark_hooks()
 
         self._is_gcp_registry = True
         ArtifactRepository.__init__(

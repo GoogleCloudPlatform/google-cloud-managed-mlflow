@@ -21,16 +21,18 @@ import importlib.abc
 import importlib.machinery
 import inspect
 import logging
-import os
 import sys
 import threading
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 _logger = logging.getLogger(__name__)
 
 PATCH_MARKER = "__mlflow_gcp_spark_patched__"
+# Non-reentrant lock guarding _HOOKS, _APPLIED_PATCHES, _RESET_CALLBACKS,
+# _FINDER_INSTALLED, and atomic attribute patching.
+# Invariant: never hold _HOOK_LOCK across imports, reflection, or callbacks.
 _HOOK_LOCK = threading.Lock()
 _HOOKS: dict[str, list[Callable[[types.ModuleType], None]]] = {}
 _APPLIED_PATCHES: list[tuple[Any, str, Any]] = []
@@ -73,7 +75,7 @@ class _PostImportFinder(importlib.abc.MetaPathFinder):
             has_hook = fullname in _HOOKS
         if not has_hook:
             return None
-        for finder in sys.meta_path:
+        for finder in tuple(sys.meta_path):
             if isinstance(finder, _PostImportFinder):
                 continue
             find_spec = getattr(finder, "find_spec", None)
@@ -111,7 +113,7 @@ class _PostImportLoader(importlib.abc.Loader):
         return getattr(self._loader, name)
 
 
-def _attach_post_init_spec(spec: Any, fullname: str, loaded: types.ModuleType) -> None:
+def _attach_post_init_spec(spec: Any, fullname: str, loaded: types.ModuleType) -> bool:
     """Defer post-import callbacks until ``spec._initializing`` clears.
 
     Cold ``import mlflow.pyfunc`` imports ``mlflow.tracking._model_registry.utils``
@@ -119,13 +121,20 @@ def _attach_post_init_spec(spec: Any, fullname: str, loaded: types.ModuleType) -
     mid-execution (``_initializing == True`` and target functions are not yet
     bound). Waiting for ``_initializing = False`` avoids mid-import
     ``AttributeError`` while still patching before ``import mlflow.pyfunc`` returns.
+
+    Returns True if callback invocation was deferred, or False if
+    ``_initializing`` had already cleared (caller must invoke immediately).
     """
     orig_cls = spec.__class__
     if getattr(orig_cls, "_mlflow_gcp_post_init", False):
-        return
+        if getattr(spec, "_initializing", False):
+            return True
+        spec.__class__ = getattr(orig_cls, "_mlflow_gcp_orig_cls", orig_cls)
+        return False
 
     class _PostInitSpec(orig_cls):  # type: ignore[valid-type, misc]
         _mlflow_gcp_post_init = True
+        _mlflow_gcp_orig_cls = orig_cls
 
         def __setattr__(self, name: str, value: Any) -> None:
             super().__setattr__(name, value)
@@ -143,6 +152,13 @@ def _attach_post_init_spec(spec: Any, fullname: str, loaded: types.ModuleType) -
         _logger.debug(
             "Unable to attach post-init spec wrapper for %s", fullname, exc_info=True
         )
+        return False
+
+    if not getattr(spec, "_initializing", False):
+        if spec.__class__ is _PostInitSpec:
+            spec.__class__ = orig_cls
+        return False
+    return True
 
 
 def when_imported(fullname: str, callback: Callable[[types.ModuleType], None]) -> None:
@@ -160,7 +176,8 @@ def when_imported(fullname: str, callback: Callable[[types.ModuleType], None]) -
         if isinstance(loaded, types.ModuleType):
             spec = getattr(loaded, "__spec__", None)
             if spec is not None and getattr(spec, "_initializing", False):
-                _attach_post_init_spec(spec, fullname, loaded)
+                if not _attach_post_init_spec(spec, fullname, loaded):
+                    call_now = loaded
             else:
                 call_now = loaded
     if call_now is not None:
@@ -224,15 +241,15 @@ _is_patched = is_patched
 
 def patch_attr(
     target: Any, attr: str, wrapper: Callable[..., Any], original: Any
-) -> None:
-    """Apply ``wrapper`` onto ``target.attr`` and record ``original`` for reset."""
-    marked = _mark(wrapper, original)
-    setattr(target, attr, marked)
+) -> bool:
+    """Atomically patch ``target.attr`` if still ``original``."""
     with _HOOK_LOCK:
+        current = getattr(target, attr, None)
+        if current is None or current is not original or is_patched(original):
+            return False
+        setattr(target, attr, _mark(wrapper, original))
         _APPLIED_PATCHES.append((target, attr, original))
-
-
-_patch_attr = patch_attr
+        return True
 
 
 def _ensure_managed_registrations(eff_tracking: str, eff_registry: str) -> None:
@@ -282,16 +299,112 @@ is_managed_context = ensure_managed_context
 # --------------------------------------------------------------------- mlflow.pyfunc
 
 
-def _merge_udf_extra_env(existing: Any, eff_registry: str | None) -> dict[str, str]:
+_ExtraEnvRewriter = Callable[
+    [tuple[Any, ...], dict[str, Any], dict[str, str]],
+    tuple[tuple[Any, ...], dict[str, Any]],
+]
+
+
+def _collect_udf_env_defaults(eff_registry: str) -> dict[str, str]:
+    from google_cloud_managed_mlflow._validation import (
+        ENDPOINT_OVERRIDE_ENV_VAR,
+        get_validated_endpoint_override,
+    )
+    from google_cloud_managed_mlflow.uri import is_gcp_registry_uri
+
+    defaults: dict[str, str] = {}
+    if is_gcp_registry_uri(eff_registry):
+        defaults["MLFLOW_REGISTRY_URI"] = eff_registry
+    endpoint_override = get_validated_endpoint_override()
+    if endpoint_override:
+        defaults[ENDPOINT_OVERRIDE_ENV_VAR] = endpoint_override
+    return defaults
+
+
+def _merge_udf_extra_env(
+    existing: Mapping[str, str] | None,
+    defaults: dict[str, str],
+) -> dict[str, str]:
     merged: dict[str, str] = dict(existing) if existing else {}
-    if eff_registry:
-        merged.setdefault("MLFLOW_REGISTRY_URI", eff_registry)
-    if "MLFLOW_GCP_ENDPOINT_OVERRIDE" in os.environ:
-        merged.setdefault(
-            "MLFLOW_GCP_ENDPOINT_OVERRIDE",
-            os.environ["MLFLOW_GCP_ENDPOINT_OVERRIDE"],
-        )
+    for key, value in defaults.items():
+        merged.setdefault(key, value)
     return merged
+
+
+def _rewrite_bound_extra_env(
+    udf_signature: inspect.Signature,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    defaults: dict[str, str],
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    try:
+        bound = udf_signature.bind(*args, **kwargs)
+    except TypeError:
+        # Let original_udf raise its native TypeError for invalid caller args.
+        return args, kwargs
+    existing: Any = bound.arguments.get("extra_env")
+    if existing is not None and not isinstance(existing, Mapping):
+        # Let original_udf raise its native error for non-Mapping extra_env.
+        return args, kwargs
+    bound.arguments["extra_env"] = _merge_udf_extra_env(existing, defaults)
+    return bound.args, dict(bound.kwargs)
+
+
+def _rewrite_kwarg_extra_env(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    defaults: dict[str, str],
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    existing: Any = kwargs.get("extra_env")
+    if existing is not None and not isinstance(existing, Mapping):
+        # Let original_udf raise its native error for non-Mapping extra_env.
+        return args, kwargs
+    new_kwargs = dict(kwargs)
+    new_kwargs["extra_env"] = _merge_udf_extra_env(existing, defaults)
+    return args, new_kwargs
+
+
+def _build_extra_env_rewriter(
+    udf_signature: inspect.Signature,
+) -> _ExtraEnvRewriter | None:
+    if "extra_env" in udf_signature.parameters:
+        return functools.partial(_rewrite_bound_extra_env, udf_signature)
+    if any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        for p in udf_signature.parameters.values()
+    ):
+        return _rewrite_kwarg_extra_env
+    return None
+
+
+def _build_spark_udf_wrapper(
+    original_udf: Callable[..., Any],
+    udf_signature: inspect.Signature,
+) -> Callable[..., Any]:
+    rewriter = _build_extra_env_rewriter(udf_signature)
+
+    @functools.wraps(original_udf)
+    def spark_udf(*args: Any, **kwargs: Any) -> Any:
+        from google_cloud_managed_mlflow.uri import resolve_managed_uris
+
+        eff_tracking, eff_registry, managed = resolve_managed_uris()
+        if not managed:
+            return original_udf(*args, **kwargs)
+        _ensure_managed_registrations(eff_tracking, eff_registry)
+        defaults = _collect_udf_env_defaults(eff_registry)
+        if not defaults:
+            return original_udf(*args, **kwargs)
+        if rewriter is None:
+            _logger.debug(
+                "Skipping extra_env injection because spark_udf signature %s "
+                "accepts neither 'extra_env' nor **kwargs.",
+                udf_signature,
+            )
+            return original_udf(*args, **kwargs)
+        call_args, call_kwargs = rewriter(args, kwargs, defaults)
+        return original_udf(*call_args, **call_kwargs)
+
+    return spark_udf
 
 
 def patch_pyfunc(module: types.ModuleType) -> None:
@@ -301,33 +414,5 @@ def patch_pyfunc(module: types.ModuleType) -> None:
         return
 
     udf_signature = inspect.signature(original_udf)
-
-    @functools.wraps(original_udf)
-    def spark_udf(spark: Any, model_uri: Any, *args: Any, **kwargs: Any) -> Any:
-        from google_cloud_managed_mlflow.uri import (
-            is_gcp_registry_uri,
-            resolve_managed_uris,
-        )
-
-        eff_tracking, eff_registry, managed = resolve_managed_uris()
-        if not managed:
-            return original_udf(spark, model_uri, *args, **kwargs)
-        _ensure_managed_registrations(eff_tracking, eff_registry)
-        reg_to_inject = eff_registry if is_gcp_registry_uri(eff_registry) else None
-        if reg_to_inject is None and "MLFLOW_GCP_ENDPOINT_OVERRIDE" not in os.environ:
-            return original_udf(spark, model_uri, *args, **kwargs)
-
-        if "extra_env" in udf_signature.parameters:
-            bound = udf_signature.bind_partial(spark, model_uri, *args, **kwargs)
-            bound.arguments["extra_env"] = _merge_udf_extra_env(
-                bound.arguments.get("extra_env"), reg_to_inject
-            )
-            return original_udf(*bound.args, **bound.kwargs)
-
-        new_kwargs = dict(kwargs)
-        new_kwargs["extra_env"] = _merge_udf_extra_env(
-            kwargs.get("extra_env"), reg_to_inject
-        )
-        return original_udf(spark, model_uri, *args, **new_kwargs)
-
-    patch_attr(module, "spark_udf", spark_udf, original_udf)
+    wrapper = _build_spark_udf_wrapper(original_udf, udf_signature)
+    patch_attr(module, "spark_udf", wrapper, original_udf)
