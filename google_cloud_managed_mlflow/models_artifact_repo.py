@@ -68,9 +68,6 @@ class GcpModelsArtifactRepository(ModelsArtifactRepository):
     ) -> None:
         """Initialize the repository for models:/ URIs."""
         from google_cloud_managed_mlflow.auth import parse_auth_mode
-        from google_cloud_managed_mlflow.registry_store import (
-            raise_for_namespace_as_registry_uri,
-        )
         from google_cloud_managed_mlflow.uri import (
             get_effective_tracking_uri,
             is_gcp_registry_uri,
@@ -103,6 +100,10 @@ class GcpModelsArtifactRepository(ModelsArtifactRepository):
                     # Enforce TLS/host policy before raising the
                     # namespace-as-registry error.
                     parse_gcp_uri(effective_registry_uri)
+                    from google_cloud_managed_mlflow.registry_store import (
+                        raise_for_namespace_as_registry_uri,
+                    )
+
                     raise_for_namespace_as_registry_uri(effective_registry_uri)
 
                 if is_gcp_registry_uri(effective_registry_uri):
@@ -149,11 +150,6 @@ class GcpModelsArtifactRepository(ModelsArtifactRepository):
         # so MLFLOW_TRACKING_INSECURE_TLS=true fails closed immediately.
         parse_gcp_uri(effective_tracking_uri)
         ensure_tracking_store_registered()
-
-        # Defense-in-depth: ensure Spark hooks install even on direct models:/ init.
-        from google_cloud_managed_mlflow.spark import install_spark_hooks
-
-        install_spark_hooks()
 
         ArtifactRepository.__init__(
             self,
@@ -221,11 +217,6 @@ class GcpModelsArtifactRepository(ModelsArtifactRepository):
             )
 
             ensure_tracking_store_registered()
-
-        # Defense-in-depth: ensure Spark hooks install even on direct models:/ init.
-        from google_cloud_managed_mlflow.spark import install_spark_hooks
-
-        install_spark_hooks()
 
         self._is_gcp_registry = True
         ArtifactRepository.__init__(

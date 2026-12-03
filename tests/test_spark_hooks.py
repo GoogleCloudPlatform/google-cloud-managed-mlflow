@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import importlib
 import importlib.abc
 import importlib.machinery
 import inspect
@@ -35,7 +36,9 @@ import mlflow.pyfunc
 import pytest
 from mlflow.exceptions import MlflowException
 
+from google_cloud_managed_mlflow._validation import get_matching_endpoint_override
 from google_cloud_managed_mlflow.spark import hooks, install_spark_hooks
+from google_cloud_managed_mlflow.uri import is_gcp_context, resolve_managed_uris
 
 _GCP_TRACKING_URI = (
     "https://mlflow.googleapis.com/v1/projects/my-project"
@@ -43,6 +46,15 @@ _GCP_TRACKING_URI = (
 )
 _GCP_REGISTRY_URI = (
     "https://mlflow.googleapis.com/v1/projects/my-project"
+    "/locations/us-central1/registries/my-registry"
+)
+_OVERRIDE_ORIGIN = "https://127.0.0.1:8443"
+_OVERRIDE_TRACKING_URI = (
+    f"{_OVERRIDE_ORIGIN}/v1/projects/my-project"
+    "/locations/us-central1/namespaces/my-namespace"
+)
+_OVERRIDE_REGISTRY_URI = (
+    f"{_OVERRIDE_ORIGIN}/v1/projects/my-project"
     "/locations/us-central1/registries/my-registry"
 )
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -120,145 +132,6 @@ def _run_python_subprocess(
     return proc.stdout.strip()
 
 
-# ---------------------------------------------------------------------------
-# 1. Cold-Import Isolation
-# ---------------------------------------------------------------------------
-
-
-def test_cold_import_isolation() -> None:
-    out = _run_python_subprocess(
-        "import sys; "
-        "import google_cloud_managed_mlflow; "
-        "from google_cloud_managed_mlflow.spark import install_spark_hooks; "
-        "install_spark_hooks(); "
-        "assert 'mlflow' not in sys.modules, 'mlflow was eagerly imported'; "
-        "assert 'pyspark' not in sys.modules, 'pyspark was eagerly imported'; "
-        "print('OK')"
-    )
-    assert out == "OK"
-
-
-# ---------------------------------------------------------------------------
-# 2. Non-GCP MLflow URI Coexistence
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("tracking_uri", ["http://localhost:5000", "sqlite:///tmp.db"])
-def test_non_gcp_coexistence_delegates_unchanged(
-    monkeypatch: pytest.MonkeyPatch, tracking_uri: str
-) -> None:
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
-    assert not hooks.is_managed_context()
-    assert getattr(mlflow.pyfunc.spark_udf, hooks.PATCH_MARKER, False)
-
-    udf_sentinel = object()
-    called: list[tuple[Any, Any]] = []
-
-    def fake_udf(
-        spark: Any,
-        model_uri: Any,
-        result_type: Any = None,
-        env_manager: Any = None,
-        params: Any = None,
-        extra_env: Any = None,
-        prebuilt_env_uri: Any = None,
-        model_config: Any = None,
-    ) -> Any:
-        called.append((model_uri, extra_env))
-        return udf_sentinel
-
-    fake_pyfunc = _make_patched_pyfunc(fake_udf)
-    assert (
-        fake_pyfunc.spark_udf(None, "models:/m/1", extra_env={"K": "V"}) is udf_sentinel
-    )
-    assert called == [("models:/m/1", {"K": "V"})]
-
-
-# ---------------------------------------------------------------------------
-# 3. Bootstrap, Entry Points, & Mid-Import Deferral
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "bootstrap_stmt",
-    [
-        (
-            "from google_cloud_managed_mlflow.tracking_store import "
-            "build_tracking_store; "
-            f"build_tracking_store('{_GCP_TRACKING_URI}')"
-        ),
-        (
-            "from google_cloud_managed_mlflow.auth import "
-            "GoogleCloudAuthProvider; "
-            "GoogleCloudAuthProvider().get_auth()"
-        ),
-        (
-            "from google_cloud_managed_mlflow.tracking_store import "
-            "ensure_tracking_store_registered; "
-            "ensure_tracking_store_registered()"
-        ),
-        (
-            "from google_cloud_managed_mlflow.registry_store import "
-            "ensure_registry_store_registered; "
-            "ensure_registry_store_registered()"
-        ),
-        (
-            "from google_cloud_managed_mlflow.registry_store import "
-            "build_registry_store; "
-            f"build_registry_store('{_GCP_REGISTRY_URI}')"
-        ),
-        (
-            "import os; "
-            f"os.environ['MLFLOW_TRACKING_URI'] = '{_GCP_TRACKING_URI}'; "
-            "from google_cloud_managed_mlflow.gcs_artifact_repo import "
-            "GcpGCSArtifactRepository; "
-            "GcpGCSArtifactRepository('gs://my-bucket/artifacts')"
-        ),
-    ],
-)
-def test_bootstrap_before_import_patches_post_import(bootstrap_stmt: str) -> None:
-    script = (
-        "import sys; "
-        f"{bootstrap_stmt}; "
-        "assert 'mlflow.pyfunc' not in sys.modules; "
-        "import mlflow.pyfunc; "
-        f"assert getattr(mlflow.pyfunc.spark_udf, {hooks.PATCH_MARKER!r}, False); "
-        "print('OK')"
-    )
-    assert _run_python_subprocess(script) == "OK"
-
-
-def test_models_artifact_repo_installs_spark_hooks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from google_cloud_managed_mlflow.models_artifact_repo import (
-        GcpModelsArtifactRepository,
-    )
-
-    _set_gcp_tracking(monkeypatch)
-    fake_client = unittest.mock.MagicMock()
-    fake_client.get_logged_model.return_value.artifact_location = (
-        "gs://my-bucket/models/m-123/artifacts"
-    )
-    with (
-        unittest.mock.patch(
-            "google_cloud_managed_mlflow.spark.install_spark_hooks"
-        ) as mock_install,
-        unittest.mock.patch(
-            "google_cloud_managed_mlflow.tracking_store."
-            "ensure_tracking_store_registered"
-        ),
-        unittest.mock.patch(
-            "google_cloud_managed_mlflow.gcs_artifact_repo.GcpGCSArtifactRepository",
-            return_value=unittest.mock.MagicMock(),
-        ),
-        unittest.mock.patch("mlflow.MlflowClient", return_value=fake_client),
-    ):
-        repo = GcpModelsArtifactRepository("models:/m-123")
-        assert repo.is_logged_model_uri is True
-        mock_install.assert_called_once()
-
-
 def _write_entry_points_dist_info(tmp_path: Path) -> None:
     dist_info = tmp_path / "google_cloud_managed_mlflow-0.1.0.dist-info"
     dist_info.mkdir()
@@ -283,89 +156,22 @@ def _write_entry_points_dist_info(tmp_path: Path) -> None:
     )
 
 
-def test_models_artifact_repo_registered_model_installs_spark_hooks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from google_cloud_managed_mlflow.models_artifact_repo import (
-        GcpModelsArtifactRepository,
+# ---------------------------------------------------------------------------
+# 1. Cold-Subprocess Isolation & Entry-Point Wiring (5 focused tests)
+# ---------------------------------------------------------------------------
+
+
+def test_cold_import_isolation() -> None:
+    out = _run_python_subprocess(
+        "import sys; "
+        "import google_cloud_managed_mlflow; "
+        "from google_cloud_managed_mlflow.spark import install_spark_hooks; "
+        "install_spark_hooks(); "
+        "assert 'mlflow' not in sys.modules, 'mlflow was eagerly imported'; "
+        "assert 'pyspark' not in sys.modules, 'pyspark was eagerly imported'; "
+        "print('OK')"
     )
-
-    _set_gcp_tracking(monkeypatch)
-    _set_gcp_registry(monkeypatch)
-    fake_client = unittest.mock.MagicMock()
-    fake_client.get_model_version_download_uri.return_value = (
-        "gs://my-bucket/models/my-model/1/artifacts"
-    )
-    with (
-        unittest.mock.patch(
-            "google_cloud_managed_mlflow.spark.install_spark_hooks"
-        ) as mock_install,
-        unittest.mock.patch(
-            "google_cloud_managed_mlflow.registry_store."
-            "ensure_registry_store_registered"
-        ),
-        unittest.mock.patch(
-            "google_cloud_managed_mlflow.tracking_store."
-            "ensure_tracking_store_registered"
-        ),
-        unittest.mock.patch("mlflow.MlflowClient", return_value=fake_client),
-        unittest.mock.patch(
-            "mlflow.store.artifact.utils.models.get_model_name_and_version",
-            return_value=("my-model", "1"),
-        ),
-        unittest.mock.patch(
-            "google_cloud_managed_mlflow.gcs_artifact_repo."
-            "GcpGCSArtifactRepository.for_registered_model",
-            return_value=unittest.mock.MagicMock(),
-        ),
-    ):
-        repo = GcpModelsArtifactRepository("models:/my-model@champion")
-        assert repo.model_name == "my-model"
-        assert repo.model_version == "1"
-        mock_install.assert_called_once()
-
-
-def test_models_artifact_repo_non_gcp_skips_install_spark_hooks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mlflow.store.artifact.models_artifact_repo import ModelsArtifactRepository
-
-    from google_cloud_managed_mlflow.models_artifact_repo import (
-        GcpModelsArtifactRepository,
-    )
-
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
-    monkeypatch.setenv("MLFLOW_REGISTRY_URI", "sqlite:///reg.db")
-    with (
-        unittest.mock.patch(
-            "google_cloud_managed_mlflow.spark.install_spark_hooks"
-        ) as mock_install,
-        unittest.mock.patch.object(
-            ModelsArtifactRepository, "__init__", return_value=None
-        ),
-    ):
-        GcpModelsArtifactRepository("models:/local-model/1")
-        mock_install.assert_not_called()
-
-
-def test_models_artifact_repo_fail_closed_skips_install_spark_hooks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from google_cloud_managed_mlflow.models_artifact_repo import (
-        GcpModelsArtifactRepository,
-    )
-
-    _set_gcp_tracking(monkeypatch)
-    _set_gcp_registry(monkeypatch)
-    monkeypatch.setenv("MLFLOW_TRACKING_INSECURE_TLS", "true")
-    with unittest.mock.patch(
-        "google_cloud_managed_mlflow.spark.install_spark_hooks"
-    ) as mock_install:
-        with pytest.raises(MlflowException, match="MLFLOW_TRACKING_INSECURE_TLS"):
-            GcpModelsArtifactRepository("models:/m-123")
-        with pytest.raises(MlflowException, match="MLFLOW_TRACKING_INSECURE_TLS"):
-            GcpModelsArtifactRepository("models:/my-model/1")
-        mock_install.assert_not_called()
+    assert out == "OK"
 
 
 def test_cold_subprocess_import_mlflow_pyfunc_first_with_entry_points(
@@ -453,33 +259,283 @@ def test_pre_mlflow_import_installs_hooks_in_cold_subprocess(
     assert out.splitlines()[-1] == "PRE_MLFLOW_OK"
 
 
-def test_when_imported_mid_init_defers_and_finder_not_double_wrapped(
+# ---------------------------------------------------------------------------
+# 2. In-Process Bootstrap Paths & Entry-Point Independence
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bootstrap_fn",
+    [
+        lambda: __import__(
+            "google_cloud_managed_mlflow.tracking_store",
+            fromlist=["build_tracking_store"],
+        ).build_tracking_store(_GCP_TRACKING_URI),
+        lambda: __import__(
+            "google_cloud_managed_mlflow.tracking_store",
+            fromlist=["ensure_tracking_store_registered"],
+        ).ensure_tracking_store_registered(),
+        lambda: __import__(
+            "google_cloud_managed_mlflow.registry_store",
+            fromlist=["build_registry_store"],
+        ).build_registry_store(_GCP_REGISTRY_URI),
+        lambda: __import__(
+            "google_cloud_managed_mlflow.registry_store",
+            fromlist=["ensure_registry_store_registered"],
+        ).ensure_registry_store_registered(),
+        lambda: (
+            __import__(
+                "google_cloud_managed_mlflow.auth",
+                fromlist=["GoogleCloudAuthProvider"],
+            )
+            .GoogleCloudAuthProvider()
+            .get_auth()
+        ),
+    ],
+    ids=[
+        "build_tracking_store",
+        "ensure_tracking_store_registered",
+        "build_registry_store",
+        "ensure_registry_store_registered",
+        "GoogleCloudAuthProvider.get_auth",
+    ],
+)
+def test_bootstrap_paths_install_and_patch_in_process(bootstrap_fn: Any) -> None:
+    hooks.reset_spark_hooks_for_testing()
+    assert not hooks.hooks_installed()
+    assert not hooks.is_patched(mlflow.pyfunc.spark_udf)
+
+    bootstrap_fn()
+
+    assert hooks.hooks_installed()
+    assert hooks.is_patched(mlflow.pyfunc.spark_udf)
+
+
+def test_gcs_artifact_repo_gcp_vs_non_gcp_and_already_installed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Mid-import _initializing=True modules run callbacks once init completes."""
-    mod_name = "test_fake_mid_init_mod"
-    fake_mod = types.ModuleType(mod_name)
-    spec = importlib.machinery.ModuleSpec(mod_name, None)
-    spec._initializing = True  # type: ignore[attr-defined]
-    fake_mod.__spec__ = spec
-    monkeypatch.setitem(sys.modules, mod_name, fake_mod)
+    from google_cloud_managed_mlflow.gcs_artifact_repo import (
+        GcpGCSArtifactRepository,
+    )
 
-    observed: list[str] = []
+    # Non-GCP context with hooks reset does NOT install Spark hooks
+    hooks.reset_spark_hooks_for_testing()
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
+    GcpGCSArtifactRepository("gs://my-bucket/artifacts")
+    assert not hooks.hooks_installed()
 
-    def cb(mod: types.ModuleType) -> None:
-        observed.append(str(getattr(mod, "ready", "missing")))
+    # GCP context with hooks reset DOES install Spark hooks
+    _set_gcp_tracking(monkeypatch)
+    GcpGCSArtifactRepository("gs://my-bucket/artifacts")
+    assert hooks.hooks_installed()
+    assert hooks.is_patched(mlflow.pyfunc.spark_udf)
 
-    hooks.when_imported(mod_name, cb)
-    hooks.when_imported(mod_name, cb)
-    assert observed == []
+    # Subsequent calls skip is_gcp_context() once hooks are installed
+    with unittest.mock.patch(
+        "google_cloud_managed_mlflow.uri.is_gcp_context",
+        side_effect=AssertionError("is_gcp_context should be skipped"),
+    ):
+        GcpGCSArtifactRepository("gs://my-bucket/artifacts")
 
-    fake_mod.ready = "yes"  # type: ignore[attr-defined]
-    orig_cls = importlib.machinery.ModuleSpec
-    spec._initializing = False  # type: ignore[attr-defined]
-    assert observed == ["yes"]
-    assert type(spec) is orig_cls
 
-    # _PostImportFinder does not double-wrap an already wrapped _PostImportLoader
+def test_models_artifact_repo_logged_model_installs_spark_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google_cloud_managed_mlflow.models_artifact_repo import (
+        GcpModelsArtifactRepository,
+    )
+
+    hooks.reset_spark_hooks_for_testing()
+    assert not hooks.hooks_installed()
+
+    _set_gcp_tracking(monkeypatch)
+    fake_client = unittest.mock.MagicMock()
+    fake_client.get_logged_model.return_value.artifact_location = (
+        "gs://my-bucket/models/m-123/artifacts"
+    )
+    with (
+        unittest.mock.patch(
+            "google_cloud_managed_mlflow.gcs_artifact_repo.GcpGCSArtifactRepository",
+            return_value=unittest.mock.MagicMock(),
+        ),
+        unittest.mock.patch("mlflow.MlflowClient", return_value=fake_client),
+    ):
+        repo = GcpModelsArtifactRepository("models:/m-123")
+        assert repo.is_logged_model_uri is True
+        assert hooks.hooks_installed()
+        assert hooks.is_patched(mlflow.pyfunc.spark_udf)
+
+
+def test_models_artifact_repo_registered_model_installs_spark_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google_cloud_managed_mlflow.models_artifact_repo import (
+        GcpModelsArtifactRepository,
+    )
+
+    hooks.reset_spark_hooks_for_testing()
+    assert not hooks.hooks_installed()
+
+    _set_gcp_tracking(monkeypatch)
+    _set_gcp_registry(monkeypatch)
+    fake_client = unittest.mock.MagicMock()
+    fake_client.get_model_version_download_uri.return_value = (
+        "gs://my-bucket/models/my-model/1/artifacts"
+    )
+    with (
+        unittest.mock.patch("mlflow.MlflowClient", return_value=fake_client),
+        unittest.mock.patch(
+            "mlflow.store.artifact.utils.models.get_model_name_and_version",
+            return_value=("my-model", "1"),
+        ),
+        unittest.mock.patch(
+            "google_cloud_managed_mlflow.gcs_artifact_repo."
+            "GcpGCSArtifactRepository.for_registered_model",
+            return_value=unittest.mock.MagicMock(),
+        ),
+    ):
+        repo = GcpModelsArtifactRepository("models:/my-model@champion")
+        assert repo.model_name == "my-model"
+        assert repo.model_version == "1"
+        assert hooks.hooks_installed()
+        assert hooks.is_patched(mlflow.pyfunc.spark_udf)
+
+
+def test_models_artifact_repo_non_gcp_skips_registry_import_and_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mlflow.store.artifact.models_artifact_repo import ModelsArtifactRepository
+
+    from google_cloud_managed_mlflow.models_artifact_repo import (
+        GcpModelsArtifactRepository,
+    )
+
+    hooks.reset_spark_hooks_for_testing()
+    monkeypatch.delitem(
+        sys.modules, "google_cloud_managed_mlflow.registry_store", raising=False
+    )
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", "sqlite:///reg.db")
+    with unittest.mock.patch.object(
+        ModelsArtifactRepository, "__init__", return_value=None
+    ):
+        GcpModelsArtifactRepository("models:/local-model/1")
+    assert "google_cloud_managed_mlflow.registry_store" not in sys.modules
+    assert not hooks.hooks_installed()
+
+
+def test_models_artifact_repo_fail_closed_skips_install_spark_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google_cloud_managed_mlflow.models_artifact_repo import (
+        GcpModelsArtifactRepository,
+    )
+
+    hooks.reset_spark_hooks_for_testing()
+    _set_gcp_tracking(monkeypatch)
+    _set_gcp_registry(monkeypatch)
+    monkeypatch.setenv("MLFLOW_TRACKING_INSECURE_TLS", "true")
+
+    with pytest.raises(MlflowException, match="MLFLOW_TRACKING_INSECURE_TLS"):
+        GcpModelsArtifactRepository("models:/m-123")
+    with pytest.raises(MlflowException, match="MLFLOW_TRACKING_INSECURE_TLS"):
+        GcpModelsArtifactRepository("models:/my-model/1")
+    assert not hooks.hooks_installed()
+
+
+# ---------------------------------------------------------------------------
+# 3. Post-Import Finder, Coexistence, Idempotency, & Resilience
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("peer_index", [0, 1])
+def test_peer_delegating_finder_coexistence_no_recursion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    peer_index: int,
+) -> None:
+    """Coexists with a peer delegating MetaPathFinder at index 0 or 1."""
+    mod_name = f"_spark_hooks_peer_test_mod_{peer_index}"
+    (tmp_path / f"{mod_name}.py").write_text("VALUE = 42\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    events: list[str] = []
+
+    class _PeerLoader(importlib.abc.Loader):
+        def __init__(self, inner: importlib.abc.Loader) -> None:
+            self._inner = inner
+
+        def create_module(
+            self, spec: importlib.machinery.ModuleSpec
+        ) -> types.ModuleType | None:
+            create = getattr(self._inner, "create_module", None)
+            return create(spec) if callable(create) else None
+
+        def exec_module(self, module: types.ModuleType) -> None:
+            self._inner.exec_module(module)
+            events.append(f"peer:{module.VALUE}")
+
+    class _PeerDelegatingFinder(importlib.abc.MetaPathFinder):
+        def find_spec(
+            self,
+            fullname: str,
+            path: Any,
+            target: types.ModuleType | None = None,
+        ) -> importlib.machinery.ModuleSpec | None:
+            if fullname != mod_name:
+                return None
+            for finder in tuple(sys.meta_path):
+                if finder is self:
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                if find_spec is None:
+                    continue
+                spec: importlib.machinery.ModuleSpec | None = find_spec(
+                    fullname, path, target
+                )
+                if spec is not None and spec.loader is not None:
+                    spec.loader = _PeerLoader(spec.loader)
+                    return spec
+            return None
+
+    hooks.reset_spark_hooks_for_testing()
+    monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    monkeypatch.setattr(hooks, "_HOOKS", dict(hooks._HOOKS))
+
+    peer_finder = _PeerDelegatingFinder()
+    our_finder = hooks._PostImportFinder()
+    with hooks._HOOK_LOCK:
+        hooks._HOOKS[mod_name] = [lambda m: events.append(f"ours:{m.VALUE}")]
+        hooks._HOOK_TARGETS = frozenset(hooks._HOOKS)
+        hooks._FINDER_INSTALLED = True
+
+    if peer_index == 0:
+        sys.meta_path.insert(0, our_finder)
+        sys.meta_path.insert(0, peer_finder)
+    else:
+        sys.meta_path.insert(0, peer_finder)
+        sys.meta_path.insert(0, our_finder)
+
+    try:
+        mod = importlib.import_module(mod_name)
+        assert mod.VALUE == 42
+        assert set(events) == {"peer:42", "ours:42"}
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+def test_post_import_finder_skips_double_wrap_and_untargeted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hooks.reset_spark_hooks_for_testing()
+    install_spark_hooks()
+    finder = next(f for f in sys.meta_path if isinstance(f, hooks._PostImportFinder))
+
+    # Fast-path returns None for untargeted module names
+    assert finder.find_spec("unrelated.module", None) is None
+
+    # Does not double-wrap an already wrapped _PostImportLoader
     inner_loader = importlib.machinery.SourceFileLoader("dummy", "/tmp/dummy.py")
     wrapped_loader = hooks._PostImportLoader(inner_loader, "mlflow.pyfunc")
     fake_spec = importlib.machinery.ModuleSpec("mlflow.pyfunc", wrapped_loader)
@@ -493,163 +549,368 @@ def test_when_imported_mid_init_defers_and_finder_not_double_wrapped(
         ) -> importlib.machinery.ModuleSpec | None:
             return fake_spec if fullname == "mlflow.pyfunc" else None
 
-    monkeypatch.setattr(sys, "meta_path", [hooks._PostImportFinder(), _CachingFinder()])
-    finder = sys.meta_path[0]
+    monkeypatch.setattr(sys, "meta_path", [finder, _CachingFinder()])
     assert finder.find_spec("mlflow.pyfunc", None) is fake_spec
     assert fake_spec.loader is wrapped_loader
 
 
-def test_run_hook_safely_isolates_callback_exceptions(
+def test_run_hook_safely_and_install_resilience(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mod = types.ModuleType("dummy_mod")
 
     def broken_hook(_module: types.ModuleType) -> None:
         raise RuntimeError("upstream symbol drift")
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger=hooks.__name__):
         hooks._run_hook_safely(broken_hook, mod)
-
     assert "broken_hook" in caplog.text
     assert "dummy_mod" in caplog.text
 
+    # install_spark_hooks swallows internal errors gracefully
+    monkeypatch.setattr(
+        hooks,
+        "when_imported",
+        unittest.mock.MagicMock(side_effect=RuntimeError("boom")),
+    )
+    install_spark_hooks()
 
-def test_patch_hooks_are_idempotent_and_reset_callbacks_deduplicate() -> None:
+
+def test_patch_hooks_are_idempotent_and_reset_restores() -> None:
     first_udf = mlflow.pyfunc.spark_udf
 
     install_spark_hooks()
     hooks.patch_pyfunc(mlflow.pyfunc)
-
     assert mlflow.pyfunc.spark_udf is first_udf
-    assert not getattr(first_udf.__wrapped__, hooks.PATCH_MARKER, False)
+    assert not hooks.is_patched(getattr(first_udf, "__wrapped__", None))
 
-    calls: list[str] = []
+    # Missing or non-callable spark_udf is a no-op
+    no_udf_mod = types.ModuleType("no_udf")
+    hooks.patch_pyfunc(no_udf_mod)
 
-    def _cb() -> None:
-        calls.append("ran")
+    hooks.reset_spark_hooks_for_testing()
+    assert not hooks.is_patched(mlflow.pyfunc.spark_udf)
+    assert not hooks.hooks_installed()
 
-    hooks.register_reset_callback(_cb)
-    hooks.register_reset_callback(_cb)
-    try:
-        hooks.reset_spark_hooks_for_testing()
-        assert calls == ["ran"]
-        assert not getattr(mlflow.pyfunc.spark_udf, hooks.PATCH_MARKER, False)
-    finally:
-        with hooks._HOOK_LOCK:
-            if _cb in hooks._RESET_CALLBACKS:
-                hooks._RESET_CALLBACKS.remove(_cb)
-        install_spark_hooks()
+    install_spark_hooks()
+    assert hooks.is_patched(mlflow.pyfunc.spark_udf)
 
 
-def test_hybrid_registry_gcp_tracking_local_does_not_pollute_auth_env(
+# ---------------------------------------------------------------------------
+# 4. URI Context Resolution & Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_disconnected_spark_context_resilience(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mlflow.store.tracking.rest_store import RestStore
+    """Disconnected Spark Connect context_fn raising RuntimeError never crashes."""
+    import mlflow.tracking._model_registry.utils as mr_utils
 
-    from google_cloud_managed_mlflow.tracking_store import build_tracking_store
+    def _broken_ctx() -> str:
+        raise RuntimeError("Spark Connect session disconnected")
+
+    monkeypatch.setattr(
+        mr_utils, "_get_registry_uri_from_context", _broken_ctx, raising=False
+    )
 
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
-    monkeypatch.setenv("MLFLOW_REGISTRY_URI", _GCP_REGISTRY_URI)
+    res_local = resolve_managed_uris()
+    assert res_local == ("http://localhost:5000", "http://localhost:5000", False)
+    assert is_gcp_context() is False
+
+    _set_gcp_tracking(monkeypatch)
+    res_gcp = resolve_managed_uris()
+    assert res_gcp == (_GCP_TRACKING_URI, _GCP_TRACKING_URI, True)
+    assert is_gcp_context() is True
+
+
+def test_set_registry_uri_empty_string_does_not_leak_stale_env_var() -> None:
+    """mlflow.set_registry_uri('') overrides stale MLFLOW_REGISTRY_URI env var."""
+    mlflow.set_tracking_uri(_GCP_TRACKING_URI)
+    mlflow.set_registry_uri(_GCP_REGISTRY_URI)
+    assert os.environ.get("MLFLOW_REGISTRY_URI") == _GCP_REGISTRY_URI
+
+    mlflow.set_registry_uri("")
+    res = resolve_managed_uris(tracking_uri="http://localhost:5000")
+    assert res == ("http://localhost:5000", "http://localhost:5000", False)
+    assert is_gcp_context(tracking_uri="http://localhost:5000") is False
+
+
+@pytest.mark.parametrize(
+    ("tracking_uri", "registry_uri", "use_env", "expected_env"),
+    [
+        pytest.param(
+            "http://localhost:5000",
+            None,
+            True,
+            None,
+            id="non-gcp-http",
+        ),
+        pytest.param(
+            "sqlite:///tmp.db",
+            None,
+            True,
+            None,
+            id="non-gcp-sqlite",
+        ),
+        pytest.param(
+            "http://localhost:5000",
+            _GCP_REGISTRY_URI,
+            True,
+            {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI},
+            id="hybrid-env-local-tracking-gcp-registry",
+        ),
+        pytest.param(
+            "file:///tmp",
+            _GCP_REGISTRY_URI,
+            False,
+            {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI},
+            id="hybrid-programmatic-local-tracking-gcp-registry",
+        ),
+        pytest.param(
+            _GCP_TRACKING_URI,
+            None,
+            True,
+            None,
+            id="gcp-tracking-only",
+        ),
+        pytest.param(
+            _GCP_TRACKING_URI,
+            "sqlite:///reg.db",
+            False,
+            None,
+            id="reverse-hybrid-gcp-tracking-local-registry",
+        ),
+        pytest.param(
+            _GCP_TRACKING_URI,
+            _GCP_REGISTRY_URI,
+            True,
+            {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI},
+            id="full-gcp",
+        ),
+    ],
+)
+def test_hybrid_tracking_and_registry_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    tracking_uri: str,
+    registry_uri: str | None,
+    use_env: bool,
+    expected_env: dict[str, str] | None,
+) -> None:
+    if use_env:
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
+        if registry_uri is not None:
+            monkeypatch.setenv("MLFLOW_REGISTRY_URI", registry_uri)
+    else:
+        mlflow.set_tracking_uri(tracking_uri)
+        if registry_uri is not None:
+            mlflow.set_registry_uri(registry_uri)
 
     fake_pyfunc, captured = _make_capturing_pyfunc()
-
-    assert fake_pyfunc.spark_udf(None, "models:/my-model@champion") == "udf-ok"
+    assert fake_pyfunc.spark_udf(None, "models:/my-model/1") == "udf-ok"
     assert "MLFLOW_TRACKING_AUTH" not in os.environ
-    assert captured[-1] == {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI}
-
-    store = build_tracking_store("http://localhost:5000")
-    assert type(store) is RestStore
+    assert captured == [expected_env]
 
 
 # ---------------------------------------------------------------------------
-# 4. patch_pyfunc: spark_udf
+# 5. Endpoint Override Scoping & Extra-Env Merging
 # ---------------------------------------------------------------------------
 
 
-def test_pyfunc_spark_udf_injects_registry_env_kw_and_positional(
+@pytest.mark.parametrize(
+    ("override_val", "tracking_uri", "registry_uri", "expected_override"),
+    [
+        pytest.param(
+            "",
+            _GCP_TRACKING_URI,
+            "",
+            "",
+            id="empty-no-registry",
+        ),
+        pytest.param(
+            "",
+            _GCP_TRACKING_URI,
+            _GCP_REGISTRY_URI,
+            "",
+            id="empty-with-registry",
+        ),
+        pytest.param(
+            "   ",
+            _GCP_TRACKING_URI,
+            _GCP_REGISTRY_URI,
+            "",
+            id="whitespace-only",
+        ),
+        pytest.param(
+            f"  {_OVERRIDE_ORIGIN}  ",
+            _OVERRIDE_TRACKING_URI,
+            _OVERRIDE_REGISTRY_URI,
+            _OVERRIDE_ORIGIN,
+            id="space-trimmed-match",
+        ),
+        pytest.param(
+            f"\n{_OVERRIDE_ORIGIN}\n",
+            _GCP_TRACKING_URI,
+            _GCP_REGISTRY_URI,
+            "",
+            id="control-chars-rejected",
+        ),
+        pytest.param(
+            "not-a-url",
+            _GCP_TRACKING_URI,
+            _GCP_REGISTRY_URI,
+            "",
+            id="malformed-rejected",
+        ),
+        pytest.param(
+            "http://example.com",
+            _GCP_TRACKING_URI,
+            _GCP_REGISTRY_URI,
+            "",
+            id="non-loopback-http-rejected",
+        ),
+        pytest.param(
+            _OVERRIDE_ORIGIN,
+            _GCP_TRACKING_URI,
+            _GCP_REGISTRY_URI,
+            "",
+            id="unrelated-override-not-forwarded",
+        ),
+        pytest.param(
+            _OVERRIDE_ORIGIN,
+            _OVERRIDE_TRACKING_URI,
+            "",
+            _OVERRIDE_ORIGIN,
+            id="matches-tracking-without-registry",
+        ),
+        pytest.param(
+            _OVERRIDE_ORIGIN,
+            _GCP_TRACKING_URI,
+            _OVERRIDE_REGISTRY_URI,
+            _OVERRIDE_ORIGIN,
+            id="matches-registry-only",
+        ),
+    ],
+)
+def test_endpoint_override_validation_and_origin_scoping(
     monkeypatch: pytest.MonkeyPatch,
+    override_val: str,
+    tracking_uri: str,
+    registry_uri: str,
+    expected_override: str,
+) -> None:
+    monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", override_val)
+    assert (
+        get_matching_endpoint_override(tracking_uri, registry_uri) == expected_override
+    )
+
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
+    if registry_uri:
+        monkeypatch.setenv("MLFLOW_REGISTRY_URI", registry_uri)
+
+    fake_mod, captured = _make_capturing_pyfunc()
+    assert fake_mod.spark_udf(None, "models:/m/1") == "udf-ok"
+
+    expected_dict: dict[str, str] = {}
+    if registry_uri:
+        expected_dict["MLFLOW_REGISTRY_URI"] = registry_uri
+    if expected_override:
+        expected_dict["MLFLOW_GCP_ENDPOINT_OVERRIDE"] = expected_override
+    assert captured == ([expected_dict] if expected_dict else [None])
+
+
+@pytest.mark.parametrize(
+    ("call_style", "extra_env_arg", "expected_captured"),
+    [
+        pytest.param(
+            "none",
+            None,
+            {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI},
+            id="no-extra-env",
+        ),
+        pytest.param(
+            "kw",
+            {"CUSTOM_VAR": "123"},
+            {"CUSTOM_VAR": "123", "MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI},
+            id="kw-dict-preserves-caller-keys",
+        ),
+        pytest.param(
+            "kw",
+            types.MappingProxyType({"FOO": "bar"}),
+            {"FOO": "bar", "MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI},
+            id="kw-mapping-proxy",
+        ),
+        pytest.param(
+            "pos",
+            None,
+            {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI},
+            id="pos-none",
+        ),
+        pytest.param(
+            "pos",
+            {"A": "1"},
+            {"A": "1", "MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI},
+            id="pos-dict-without-registry-key",
+        ),
+        pytest.param(
+            "pos",
+            {
+                "MLFLOW_REGISTRY_URI": (
+                    "https://mlflow.googleapis.com/v1/projects/other-project"
+                    "/locations/us-central1/registries/other-reg"
+                ),
+                "FOO": "bar",
+            },
+            {
+                "MLFLOW_REGISTRY_URI": (
+                    "https://mlflow.googleapis.com/v1/projects/other-project"
+                    "/locations/us-central1/registries/other-reg"
+                ),
+                "FOO": "bar",
+            },
+            id="pos-preserves-explicit-registry-key",
+        ),
+    ],
+)
+def test_pyfunc_spark_udf_extra_env_merging(
+    monkeypatch: pytest.MonkeyPatch,
+    call_style: str,
+    extra_env_arg: Any,
+    expected_captured: dict[str, str],
 ) -> None:
     _set_gcp_tracking(monkeypatch)
     _set_gcp_registry(monkeypatch)
-    monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", "https://127.0.0.1:8443")
 
+    snapshot = dict(extra_env_arg) if extra_env_arg is not None else None
     fake_mod, captured = _make_capturing_pyfunc()
 
-    # Keyword extra_env preserves existing keys and adds MLFLOW_REGISTRY_URI + override
-    user_env = {"CUSTOM_VAR": "123"}
-    assert (
-        fake_mod.spark_udf(None, "models:/my-model@champion", extra_env=user_env)
-        == "udf-ok"
-    )
-    assert user_env == {"CUSTOM_VAR": "123"}  # caller dict not mutated
-    assert captured[-1] == {
-        "CUSTOM_VAR": "123",
-        "MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI,
-        "MLFLOW_GCP_ENDPOINT_OVERRIDE": "https://127.0.0.1:8443",
-    }
+    if call_style == "none":
+        res = fake_mod.spark_udf(None, "models:/my-model@champion")
+    elif call_style == "kw":
+        res = fake_mod.spark_udf(
+            None, "models:/my-model@champion", extra_env=extra_env_arg
+        )
+    else:
+        res = fake_mod.spark_udf(
+            None, "models:/my-model@champion", "double", None, None, extra_env_arg
+        )
 
-    # Positional extra_env does not overwrite user-specified MLFLOW_REGISTRY_URI
-    custom_reg = (
-        "https://mlflow.googleapis.com/v1/projects/other-project"
-        "/locations/us-central1/registries/other-reg"
-    )
-    fake_mod.spark_udf(
-        None,
-        "models:/my-model@champion",
-        "double",
-        None,
-        None,
-        {"MLFLOW_REGISTRY_URI": custom_reg, "FOO": "bar"},
-    )
-    assert captured[-1] == {
-        "MLFLOW_REGISTRY_URI": custom_reg,
-        "FOO": "bar",
-        "MLFLOW_GCP_ENDPOINT_OVERRIDE": "https://127.0.0.1:8443",
-    }
-
-    # No extra_env passed
-    fake_mod.spark_udf(None, "models:/my-model@champion")
-    assert captured[-1] == {
-        "MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI,
-        "MLFLOW_GCP_ENDPOINT_OVERRIDE": "https://127.0.0.1:8443",
-    }
+    assert res == "udf-ok"
+    if isinstance(extra_env_arg, dict):
+        assert extra_env_arg == snapshot
+    assert captured == [expected_captured]
 
 
-def test_pyfunc_spark_udf_skips_injection_without_gcp_registry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _set_gcp_tracking(monkeypatch)
-    # No MLFLOW_REGISTRY_URI -> resolved registry URI is the namespace tracking URI
-    fake_mod, captured = _make_capturing_pyfunc()
-
-    fake_mod.spark_udf(None, "runs:/r1/m")
-    assert captured[-1] is None
-
-
-def test_pyfunc_spark_udf_propagates_endpoint_override_without_registry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", "https://127.0.0.1:8443")
-    monkeypatch.setenv(
-        "MLFLOW_TRACKING_URI",
-        "https://127.0.0.1:8443/v1/projects/my-project"
-        "/locations/us-central1/namespaces/my-namespace",
-    )
-
-    fake_mod, captured = _make_capturing_pyfunc()
-
-    assert fake_mod.spark_udf(None, "runs:/run-123/model") == "udf-ok"
-    assert captured == [{"MLFLOW_GCP_ENDPOINT_OVERRIDE": "https://127.0.0.1:8443"}]
-
-
-def test_pyfunc_spark_udf_legacy_signature_without_extra_env_or_kwargs(
+def test_pyfunc_spark_udf_legacy_and_var_kwargs_and_alt_names(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Older spark_udf without extra_env or **kwargs delegates without TypeError."""
     _set_gcp_tracking(monkeypatch)
     _set_gcp_registry(monkeypatch)
 
+    # 1. Legacy signature without extra_env or **kwargs delegates cleanly
     called: list[tuple[Any, Any, Any, Any]] = []
 
     def legacy_udf(
@@ -661,128 +922,57 @@ def test_pyfunc_spark_udf_legacy_signature_without_extra_env_or_kwargs(
         called.append((spark, model_uri, result_type, env_manager))
         return "legacy-ok"
 
-    fake_mod = _make_patched_pyfunc(legacy_udf)
-
+    legacy_mod = _make_patched_pyfunc(legacy_udf)
     with caplog.at_level(logging.DEBUG, logger=hooks.__name__):
-        res = fake_mod.spark_udf("s", "models:/m/1", "double", "local")
-
-    assert res == "legacy-ok"
+        assert (
+            legacy_mod.spark_udf("s", "models:/m/1", "double", "local") == "legacy-ok"
+        )
     assert called == [("s", "models:/m/1", "double", "local")]
     assert "Skipping extra_env injection" in caplog.text
 
-
-def test_pyfunc_spark_udf_var_kwargs_without_explicit_extra_env(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Custom spark_udf without extra_env param but with **kwargs injects cleanly."""
-    _set_gcp_tracking(monkeypatch)
-    _set_gcp_registry(monkeypatch)
-
-    captured: list[dict[str, Any]] = []
+    # 2. **kwargs signature without explicit extra_env param injects cleanly
+    captured_kw: list[dict[str, Any]] = []
 
     def var_kw_udf(spark: Any, model_uri: Any, **kwargs: Any) -> str:
-        captured.append(kwargs)
+        captured_kw.append(kwargs)
         return "kw-ok"
 
-    fake_mod = _make_patched_pyfunc(var_kw_udf)
-
-    assert fake_mod.spark_udf(None, "models:/m/1", result_type="double") == "kw-ok"
-    assert captured[-1] == {
+    kw_mod = _make_patched_pyfunc(var_kw_udf)
+    assert kw_mod.spark_udf(None, "models:/m/1", result_type="double") == "kw-ok"
+    assert captured_kw[-1] == {
         "result_type": "double",
         "extra_env": {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI},
     }
 
-    caller_env = types.MappingProxyType({"USER_KEY": "val"})
-    assert fake_mod.spark_udf(None, "models:/m/1", extra_env=caller_env) == "kw-ok"
-    assert captured[-1] == {
-        "extra_env": {
-            "USER_KEY": "val",
-            "MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI,
-        }
-    }
+    # 3. Alternate leading parameter names forwarded by keyword
+    observed_alt: list[tuple[Any, Any, Any]] = []
+
+    def alt_udf(session: Any, uri: Any, extra_env: Any = None) -> str:
+        observed_alt.append((session, uri, extra_env))
+        return "alt-ok"
+
+    alt_mod = _make_patched_pyfunc(alt_udf)
+    assert alt_mod.spark_udf(session="s", uri="models:/m/1") == "alt-ok"
+    assert observed_alt == [
+        ("s", "models:/m/1", {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI})
+    ]
 
 
-@pytest.mark.parametrize("override_val", ["", "   "])
-def test_pyfunc_spark_udf_ignores_empty_or_whitespace_endpoint_override(
-    monkeypatch: pytest.MonkeyPatch,
-    override_val: str,
-) -> None:
-    _set_gcp_tracking(monkeypatch)
-    monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", override_val)
-
-    fake_mod, captured = _make_capturing_pyfunc()
-
-    # Without GCP registry, extra_env remains None
-    fake_mod.spark_udf(None, "runs:/r1/m")
-    assert captured[-1] is None
-
-    # With GCP registry, only MLFLOW_REGISTRY_URI is injected
-    _set_gcp_registry(monkeypatch)
-    fake_mod.spark_udf(None, "models:/m/1")
-    assert captured[-1] == {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI}
-
-
-def test_pyfunc_spark_udf_endpoint_override_valid_space_trimmed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Space-padded valid override normalizes and injects without trailing spaces."""
-    _set_gcp_tracking(monkeypatch)
-    _set_gcp_registry(monkeypatch)
-    fake_mod, captured = _make_capturing_pyfunc()
-
-    monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", "  https://127.0.0.1:8443  ")
-    fake_mod.spark_udf(None, "models:/m/1")
-    assert captured[-1] == {
-        "MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI,
-        "MLFLOW_GCP_ENDPOINT_OVERRIDE": "https://127.0.0.1:8443",
-    }
-
-
-@pytest.mark.parametrize(
-    "invalid_override",
-    ["\nhttps://127.0.0.1:8443\n", "not-a-url", "http://example.com"],
-)
-def test_pyfunc_spark_udf_endpoint_override_rejects_invalid_values(
-    monkeypatch: pytest.MonkeyPatch,
-    invalid_override: str,
-) -> None:
-    """Control-char, malformed, and non-loopback HTTP overrides are not injected."""
-    _set_gcp_tracking(monkeypatch)
-    _set_gcp_registry(monkeypatch)
-    fake_mod, captured = _make_capturing_pyfunc()
-
-    monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", invalid_override)
-    fake_mod.spark_udf(None, "models:/m/1")
-    assert captured[-1] == {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI}
-
-
-def test_pyfunc_spark_udf_mapping_proxy_extra_env_no_mutation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _set_gcp_tracking(monkeypatch)
-    _set_gcp_registry(monkeypatch)
-
-    fake_mod, captured = _make_capturing_pyfunc()
-
-    backing = {"FOO": "bar"}
-    proxy = types.MappingProxyType(backing)
-    assert fake_mod.spark_udf(None, "models:/m/1", extra_env=proxy) == "udf-ok"
-    assert backing == {"FOO": "bar"}
-    assert captured[-1] == {
-        "FOO": "bar",
-        "MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI,
-    }
-
-
+@pytest.mark.parametrize("use_var_kwargs", [False, True], ids=["bound", "var_kwargs"])
 def test_pyfunc_spark_udf_non_mapping_extra_env_delegates_native_error(
     monkeypatch: pytest.MonkeyPatch,
+    use_var_kwargs: bool,
 ) -> None:
     _set_gcp_tracking(monkeypatch)
     _set_gcp_registry(monkeypatch)
 
     received: list[Any] = []
 
-    def strict_udf(
+    def _var_kw_udf(spark: Any, model_uri: Any, **kwargs: Any) -> str:
+        received.append(kwargs.get("extra_env"))
+        raise ValueError("native invalid extra_env")
+
+    def _bound_udf(
         spark: Any,
         model_uri: Any,
         result_type: Any = None,
@@ -791,7 +981,9 @@ def test_pyfunc_spark_udf_non_mapping_extra_env_delegates_native_error(
         received.append(extra_env)
         raise ValueError("native invalid extra_env")
 
-    fake_mod = _make_patched_pyfunc(strict_udf)
+    target_udf: Any = _var_kw_udf if use_var_kwargs else _bound_udf
+
+    fake_mod = _make_patched_pyfunc(target_udf)
     with pytest.raises(ValueError, match="native invalid extra_env"):
         fake_mod.spark_udf(None, "models:/m/1", extra_env=123)
     assert received[-1] == 123
@@ -834,85 +1026,9 @@ def test_pyfunc_spark_udf_invalid_args_delegate_native_type_error(
         fake_mod.spark_udf(None)
 
 
-def test_pyfunc_spark_udf_var_kwargs_non_mapping_extra_env_delegates_native_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _set_gcp_tracking(monkeypatch)
-    _set_gcp_registry(monkeypatch)
-
-    received_kw: list[Any] = []
-
-    def var_kw_udf(spark: Any, model_uri: Any, **kwargs: Any) -> str:
-        received_kw.append(kwargs.get("extra_env"))
-        raise ValueError("native kw invalid extra_env")
-
-    fake_kw_mod = _make_patched_pyfunc(var_kw_udf)
-    with pytest.raises(ValueError, match="native kw invalid extra_env"):
-        fake_kw_mod.spark_udf(None, "models:/m/1", extra_env=123)
-    assert received_kw[-1] == 123
-
-
-def test_pyfunc_spark_udf_alternate_leading_param_names_by_keyword(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Wrapper forwards keyword-passed leading args with alternate param names."""
-    _set_gcp_tracking(monkeypatch)
-    _set_gcp_registry(monkeypatch)
-
-    observed: list[tuple[Any, Any, Any]] = []
-
-    def alt_udf(session: Any, uri: Any, extra_env: Any = None) -> str:
-        observed.append((session, uri, extra_env))
-        return "alt-ok"
-
-    fake_mod = _make_patched_pyfunc(alt_udf)
-    assert fake_mod.spark_udf(session="s", uri="models:/m/1") == "alt-ok"
-    assert observed == [
-        ("s", "models:/m/1", {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI})
-    ]
-
-
-def test_pyfunc_spark_udf_positional_extra_env_none_and_dict_without_registry_key(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _set_gcp_tracking(monkeypatch)
-    _set_gcp_registry(monkeypatch)
-
-    fake_mod, captured = _make_capturing_pyfunc()
-
-    # Positional extra_env=None
-    fake_mod.spark_udf(None, "models:/m/1", None, None, None, None)
-    assert captured[-1] == {"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI}
-
-    # Positional extra_env={"A": "1"} without MLFLOW_REGISTRY_URI
-    caller_dict = {"A": "1"}
-    fake_mod.spark_udf(None, "models:/m/1", None, None, None, caller_dict)
-    assert caller_dict == {"A": "1"}
-    assert captured[-1] == {"A": "1", "MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI}
-
-
-def test_pyfunc_spark_udf_reverse_hybrid_gcp_tracking_explicit_non_gcp_registry() -> (
-    None
-):
-    """GCP tracking + non-GCP registry URI does not inject MLFLOW_REGISTRY_URI."""
-    mlflow.set_tracking_uri(_GCP_TRACKING_URI)
-    mlflow.set_registry_uri("sqlite:///reg.db")
-
-    fake_mod, captured = _make_capturing_pyfunc()
-
-    assert fake_mod.spark_udf(None, "models:/m/1") == "udf-ok"
-    assert captured == [None]
-
-
-def test_pyfunc_spark_udf_programmatic_hybrid_local_tracking_gcp_registry() -> None:
-    """Programmatic file:// tracking + GCP registry injects MLFLOW_REGISTRY_URI."""
-    mlflow.set_tracking_uri("file:///tmp")
-    mlflow.set_registry_uri(_GCP_REGISTRY_URI)
-
-    fake_mod, captured = _make_capturing_pyfunc()
-
-    assert fake_mod.spark_udf(None, "models:/m/1") == "udf-ok"
-    assert captured == [{"MLFLOW_REGISTRY_URI": _GCP_REGISTRY_URI}]
+# ---------------------------------------------------------------------------
+# 6. Multithreaded Concurrency Tests
+# ---------------------------------------------------------------------------
 
 
 def test_multithreaded_concurrent_cold_install_spark_hooks() -> None:

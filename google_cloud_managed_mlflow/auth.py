@@ -38,6 +38,7 @@ from mlflow.tracking.request_auth.abstract_request_auth_provider import (
 )
 
 from google_cloud_managed_mlflow._validation import (
+    ENDPOINT_OVERRIDE_ENV_VAR,
     _contains_control_chars,
     _is_allowed_destination,
     _parse_validated_endpoint_url,
@@ -135,7 +136,7 @@ def _is_gcp_request_url(url: str | None) -> bool:
     if not hostname:
         return False
 
-    override = os.environ.get("MLFLOW_GCP_ENDPOINT_OVERRIDE", "").strip()
+    override = os.environ.get(ENDPOINT_OVERRIDE_ENV_VAR, "").strip()
     if override:
         try:
             override_host = (urllib.parse.urlsplit(override).hostname or "").lower()

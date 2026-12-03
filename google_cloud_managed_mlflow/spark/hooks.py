@@ -30,21 +30,20 @@ from typing import Any
 _logger = logging.getLogger(__name__)
 
 PATCH_MARKER = "__mlflow_gcp_spark_patched__"
-# Non-reentrant lock guarding _HOOKS, _APPLIED_PATCHES, _RESET_CALLBACKS,
+# Non-reentrant lock guarding _HOOKS, _HOOK_TARGETS, _APPLIED_PATCHES,
 # _FINDER_INSTALLED, and atomic attribute patching.
 # Invariant: never hold _HOOK_LOCK across imports, reflection, or callbacks.
 _HOOK_LOCK = threading.Lock()
 _HOOKS: dict[str, list[Callable[[types.ModuleType], None]]] = {}
+_HOOK_TARGETS: frozenset[str] = frozenset()
 _APPLIED_PATCHES: list[tuple[Any, str, Any]] = []
-_RESET_CALLBACKS: list[Callable[[], None]] = []
 _FINDER_INSTALLED = False
+_FIND_SPEC_STATE = threading.local()
 
 
-def register_reset_callback(cb: Callable[[], None]) -> None:
-    """Register a teardown callback invoked by ``reset_spark_hooks_for_testing``."""
-    with _HOOK_LOCK:
-        if cb not in _RESET_CALLBACKS:
-            _RESET_CALLBACKS.append(cb)
+def hooks_installed() -> bool:
+    """Return True if the Spark post-import hook finder is currently installed."""
+    return _FINDER_INSTALLED
 
 
 def _run_hook_safely(
@@ -71,24 +70,37 @@ class _PostImportFinder(importlib.abc.MetaPathFinder):
         path: Any,
         target: types.ModuleType | None = None,
     ) -> importlib.machinery.ModuleSpec | None:
-        with _HOOK_LOCK:
-            has_hook = fullname in _HOOKS
-        if not has_hook:
+        if fullname not in _HOOK_TARGETS:
             return None
-        for finder in tuple(sys.meta_path):
-            if isinstance(finder, _PostImportFinder):
-                continue
-            find_spec = getattr(finder, "find_spec", None)
-            if find_spec is None:
-                continue
-            spec: importlib.machinery.ModuleSpec | None = find_spec(
-                fullname, path, target
-            )
-            if spec is not None and spec.loader is not None:
-                if not isinstance(spec.loader, _PostImportLoader):
-                    spec.loader = _PostImportLoader(spec.loader, fullname)
-                return spec
-        return None
+        active: set[str] | None = getattr(_FIND_SPEC_STATE, "active", None)
+        if active is None:
+            active = set()
+            _FIND_SPEC_STATE.active = active
+        if fullname in active:
+            return None
+        active.add(fullname)
+        try:
+            meta_path = tuple(sys.meta_path)
+            try:
+                start_idx = meta_path.index(self) + 1
+            except ValueError:
+                start_idx = 0
+            for finder in meta_path[start_idx:]:
+                if isinstance(finder, _PostImportFinder):
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                if find_spec is None:
+                    continue
+                spec: importlib.machinery.ModuleSpec | None = find_spec(
+                    fullname, path, target
+                )
+                if spec is not None and spec.loader is not None:
+                    if not isinstance(spec.loader, _PostImportLoader):
+                        spec.loader = _PostImportLoader(spec.loader, fullname)
+                    return spec
+            return None
+        finally:
+            active.discard(fullname)
 
 
 class _PostImportLoader(importlib.abc.Loader):
@@ -113,57 +125,9 @@ class _PostImportLoader(importlib.abc.Loader):
         return getattr(self._loader, name)
 
 
-def _attach_post_init_spec(spec: Any, fullname: str, loaded: types.ModuleType) -> bool:
-    """Defer post-import callbacks until ``spec._initializing`` clears.
-
-    Cold ``import mlflow.pyfunc`` imports ``mlflow.tracking._model_registry.utils``
-    and triggers plugin entry-point discovery while ``mlflow.pyfunc`` is still
-    mid-execution (``_initializing == True`` and target functions are not yet
-    bound). Waiting for ``_initializing = False`` avoids mid-import
-    ``AttributeError`` while still patching before ``import mlflow.pyfunc`` returns.
-
-    Returns True if callback invocation was deferred, or False if
-    ``_initializing`` had already cleared (caller must invoke immediately).
-    """
-    orig_cls = spec.__class__
-    if getattr(orig_cls, "_mlflow_gcp_post_init", False):
-        if getattr(spec, "_initializing", False):
-            return True
-        spec.__class__ = getattr(orig_cls, "_mlflow_gcp_orig_cls", orig_cls)
-        return False
-
-    class _PostInitSpec(orig_cls):  # type: ignore[valid-type, misc]
-        _mlflow_gcp_post_init = True
-        _mlflow_gcp_orig_cls = orig_cls
-
-        def __setattr__(self, name: str, value: Any) -> None:
-            super().__setattr__(name, value)
-            if name == "_initializing" and not value:
-                self.__class__ = orig_cls
-                if sys.modules.get(fullname) is loaded:
-                    with _HOOK_LOCK:
-                        callbacks = list(_HOOKS.get(fullname, ()))
-                    for cb in callbacks:
-                        _run_hook_safely(cb, loaded)
-
-    try:
-        spec.__class__ = _PostInitSpec
-    except TypeError:
-        _logger.debug(
-            "Unable to attach post-init spec wrapper for %s", fullname, exc_info=True
-        )
-        return False
-
-    if not getattr(spec, "_initializing", False):
-        if spec.__class__ is _PostInitSpec:
-            spec.__class__ = orig_cls
-        return False
-    return True
-
-
 def when_imported(fullname: str, callback: Callable[[types.ModuleType], None]) -> None:
     """Invoke ``callback(module)`` now if initialized, or on import completion."""
-    global _FINDER_INSTALLED
+    global _FINDER_INSTALLED, _HOOK_TARGETS
     call_now: types.ModuleType | None = None
     with _HOOK_LOCK:
         if not _FINDER_INSTALLED:
@@ -172,14 +136,10 @@ def when_imported(fullname: str, callback: Callable[[types.ModuleType], None]) -
         callbacks = _HOOKS.setdefault(fullname, [])
         if callback not in callbacks:
             callbacks.append(callback)
+        _HOOK_TARGETS = frozenset(_HOOKS)
         loaded = sys.modules.get(fullname)
         if isinstance(loaded, types.ModuleType):
-            spec = getattr(loaded, "__spec__", None)
-            if spec is not None and getattr(spec, "_initializing", False):
-                if not _attach_post_init_spec(spec, fullname, loaded):
-                    call_now = loaded
-            else:
-                call_now = loaded
+            call_now = loaded
     if call_now is not None:
         _run_hook_safely(callback, call_now)
 
@@ -194,26 +154,18 @@ def install_spark_hooks() -> None:
 
 def reset_spark_hooks_for_testing() -> None:
     """Restore patched MLflow callables and clear global hook state."""
-    global _FINDER_INSTALLED
+    global _FINDER_INSTALLED, _HOOK_TARGETS
     with _HOOK_LOCK:
         _HOOKS.clear()
+        _HOOK_TARGETS = frozenset()
         applied = list(reversed(_APPLIED_PATCHES))
         _APPLIED_PATCHES.clear()
-        reset_callbacks = list(_RESET_CALLBACKS)
         sys.meta_path[:] = [
             finder
             for finder in sys.meta_path
             if not isinstance(finder, _PostImportFinder)
         ]
         _FINDER_INSTALLED = False
-
-    for cb in reset_callbacks:
-        try:
-            cb()
-        except Exception:
-            _logger.debug(
-                "Reset callback %r failed during test reset", cb, exc_info=True
-            )
 
     for target, attr, original in applied:
         try:
@@ -234,9 +186,6 @@ def _mark(func: Callable[..., Any], original: Callable[..., Any]) -> Callable[..
 def is_patched(func: Any) -> bool:
     """Return True if ``func`` was wrapped by a Managed MLflow hook."""
     return bool(getattr(func, PATCH_MARKER, False))
-
-
-_is_patched = is_patched
 
 
 def patch_attr(
@@ -274,28 +223,6 @@ def _ensure_managed_registrations(eff_tracking: str, eff_registry: str) -> None:
         ensure_registry_store_registered()
 
 
-def ensure_managed_context(
-    tracking_uri: str | None = None,
-    registry_uri: str | None = None,
-) -> bool:
-    """Return True if targeting Managed MLflow, registering auth/stores if active.
-
-    For a pure, side-effect-free predicate without store/auth registration, use
-    ``google_cloud_managed_mlflow.uri.is_gcp_context``.
-    """
-    from google_cloud_managed_mlflow.uri import resolve_managed_uris
-
-    eff_tracking, eff_registry, managed = resolve_managed_uris(
-        tracking_uri, registry_uri
-    )
-    if managed:
-        _ensure_managed_registrations(eff_tracking, eff_registry)
-    return managed
-
-
-is_managed_context = ensure_managed_context
-
-
 # --------------------------------------------------------------------- mlflow.pyfunc
 
 
@@ -305,26 +232,32 @@ _ExtraEnvRewriter = Callable[
 ]
 
 
-def _collect_udf_env_defaults(eff_registry: str) -> dict[str, str]:
+def _collect_udf_env_defaults(eff_tracking: str, eff_registry: str) -> dict[str, str]:
     from google_cloud_managed_mlflow._validation import (
         ENDPOINT_OVERRIDE_ENV_VAR,
-        get_validated_endpoint_override,
+        get_matching_endpoint_override,
     )
     from google_cloud_managed_mlflow.uri import is_gcp_registry_uri
 
     defaults: dict[str, str] = {}
     if is_gcp_registry_uri(eff_registry):
         defaults["MLFLOW_REGISTRY_URI"] = eff_registry
-    endpoint_override = get_validated_endpoint_override()
+    # Forward MLFLOW_GCP_ENDPOINT_OVERRIDE only when it matches an active URI
+    # origin. GOOGLE_CLOUD_MANAGED_MLFLOW_AUTH_MODE is intentionally not
+    # propagated because driver and executor identities can differ in GCS IAM
+    # permissions.
+    endpoint_override = get_matching_endpoint_override(eff_tracking, eff_registry)
     if endpoint_override:
         defaults[ENDPOINT_OVERRIDE_ENV_VAR] = endpoint_override
     return defaults
 
 
 def _merge_udf_extra_env(
-    existing: Mapping[str, str] | None,
+    existing: Any,
     defaults: dict[str, str],
-) -> dict[str, str]:
+) -> dict[str, str] | None:
+    if existing is not None and not isinstance(existing, Mapping):
+        return None
     merged: dict[str, str] = dict(existing) if existing else {}
     for key, value in defaults.items():
         merged.setdefault(key, value)
@@ -342,11 +275,11 @@ def _rewrite_bound_extra_env(
     except TypeError:
         # Let original_udf raise its native TypeError for invalid caller args.
         return args, kwargs
-    existing: Any = bound.arguments.get("extra_env")
-    if existing is not None and not isinstance(existing, Mapping):
+    merged = _merge_udf_extra_env(bound.arguments.get("extra_env"), defaults)
+    if merged is None:
         # Let original_udf raise its native error for non-Mapping extra_env.
         return args, kwargs
-    bound.arguments["extra_env"] = _merge_udf_extra_env(existing, defaults)
+    bound.arguments["extra_env"] = merged
     return bound.args, dict(bound.kwargs)
 
 
@@ -355,12 +288,12 @@ def _rewrite_kwarg_extra_env(
     kwargs: dict[str, Any],
     defaults: dict[str, str],
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    existing: Any = kwargs.get("extra_env")
-    if existing is not None and not isinstance(existing, Mapping):
+    merged = _merge_udf_extra_env(kwargs.get("extra_env"), defaults)
+    if merged is None:
         # Let original_udf raise its native error for non-Mapping extra_env.
         return args, kwargs
     new_kwargs = dict(kwargs)
-    new_kwargs["extra_env"] = _merge_udf_extra_env(existing, defaults)
+    new_kwargs["extra_env"] = merged
     return args, new_kwargs
 
 
@@ -391,7 +324,7 @@ def _build_spark_udf_wrapper(
         if not managed:
             return original_udf(*args, **kwargs)
         _ensure_managed_registrations(eff_tracking, eff_registry)
-        defaults = _collect_udf_env_defaults(eff_registry)
+        defaults = _collect_udf_env_defaults(eff_tracking, eff_registry)
         if not defaults:
             return original_udf(*args, **kwargs)
         if rewriter is None:

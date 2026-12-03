@@ -151,15 +151,26 @@ def _resolve_endpoint_override() -> tuple[str, _EndpointOrigin] | None:
         return None
 
 
-def get_validated_endpoint_override() -> str:
-    """Return the validated, space-trimmed endpoint override URL, or ``""``.
+def get_matching_endpoint_override(*uris: str) -> str:
+    """Return the validated endpoint override if any URI matches its origin.
 
     Returns ``""`` when the override environment variable is unset, empty,
-    contains control characters or leading/trailing non-space whitespace, or
-    fails endpoint URL policy validation.
+    contains control characters or leading/trailing non-space whitespace,
+    fails endpoint URL policy validation, or does not match any provided URI.
     """
     resolved = _resolve_endpoint_override()
-    return resolved[0] if resolved is not None else ""
+    if resolved is None:
+        return ""
+    raw_override, override_origin = resolved
+    for candidate in uris:
+        if not candidate:
+            continue
+        try:
+            if _parse_validated_endpoint_url(candidate) == override_origin:
+                return raw_override
+        except MlflowException:
+            continue
+    return ""
 
 
 def _is_allowed_destination(origin: _EndpointOrigin) -> bool:

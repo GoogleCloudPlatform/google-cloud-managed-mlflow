@@ -980,6 +980,27 @@ def _get_registry_store_cls() -> type[Any]:
     return _REGISTRY_STORE_CLS
 
 
+# Default to v1alpha when store_uri cannot be validated/parsed because Managed
+# MLflow registries are currently exposed under the v1alpha API surface.
+_FALLBACK_REGISTRY_URI_EXAMPLE = (
+    "https://mlflow.googleapis.com/v1alpha/projects/<project>/"
+    "locations/<location>/registries/<registry>"
+)
+
+
+def _example_registry_uri(store_uri: str) -> str:
+    """Return a registry URI example matching the namespace URI's endpoint."""
+    from mlflow.exceptions import MlflowException
+
+    from google_cloud_managed_mlflow.uri import parse_gcp_uri
+
+    try:
+        parsed = parse_gcp_uri(store_uri)
+    except MlflowException:
+        return _FALLBACK_REGISTRY_URI_EXAMPLE
+    return f"{parsed.api_root}/{parsed.parent}/registries/<registry>"
+
+
 def raise_for_namespace_as_registry_uri(store_uri: str) -> NoReturn:
     """Raise an MlflowException explaining that a namespace URI cannot be used
     as a registry URI.
@@ -990,10 +1011,14 @@ def raise_for_namespace_as_registry_uri(store_uri: str) -> NoReturn:
     raise MlflowException(
         f"The provided URI '{store_uri}' is a Managed MLflow tracking "
         "namespace URI, not a model registry URI. Managed MLflow requires "
-        "a dedicated model registry URI (e.g., "
-        "'https://mlflow.googleapis.com/v1/projects/<project>/"
-        "locations/<location>/registries/<registry>'). "
-        "Please configure MLFLOW_REGISTRY_URI or pass registry_uri explicitly.",
+        f"a dedicated model registry URI (e.g., '{_example_registry_uri(store_uri)}'). "
+        "Please configure MLFLOW_REGISTRY_URI or pass registry_uri explicitly. "
+        "If this is raised inside a Spark executor or custom UDF (for example "
+        "when using an older client plugin or loading a models:/ URI inside a "
+        "custom pandas_udf under Spark Connect), set MLFLOW_REGISTRY_URI in the "
+        "executor environment or pass "
+        "extra_env={'MLFLOW_REGISTRY_URI': '<registry URI>'} to "
+        "mlflow.pyfunc.spark_udf().",
         error_code=INVALID_PARAMETER_VALUE,
     )
 
