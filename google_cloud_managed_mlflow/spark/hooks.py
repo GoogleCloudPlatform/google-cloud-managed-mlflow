@@ -30,20 +30,27 @@ from typing import Any
 _logger = logging.getLogger(__name__)
 
 PATCH_MARKER = "__mlflow_gcp_spark_patched__"
-# Non-reentrant lock guarding _HOOKS, _HOOK_TARGETS, _APPLIED_PATCHES,
-# _FINDER_INSTALLED, and atomic attribute patching.
+_PYFUNC_MODULE = "mlflow.pyfunc"
+# Non-reentrant lock serializing mutations to _HOOKS, _HOOK_TARGETS,
+# _REGISTERED_HOOKS, _APPLIED_PATCHES, _FINDER_INSTALLED, and atomic
+# attribute patching. Fast-path readers (find_spec, hooks_installed,
+# install_spark_hooks) read immutable snapshots and _FINDER_INSTALLED
+# lock-free and fall through to locked registration if state is unsettled.
 # Invariant: never hold _HOOK_LOCK across imports, reflection, or callbacks.
 _HOOK_LOCK = threading.Lock()
 _HOOKS: dict[str, list[Callable[[types.ModuleType], None]]] = {}
 _HOOK_TARGETS: frozenset[str] = frozenset()
+_REGISTERED_HOOKS: frozenset[tuple[str, Callable[[types.ModuleType], None]]] = (
+    frozenset()
+)
 _APPLIED_PATCHES: list[tuple[Any, str, Any]] = []
 _FINDER_INSTALLED = False
 _FIND_SPEC_STATE = threading.local()
 
 
 def hooks_installed() -> bool:
-    """Return True if the Spark post-import hook finder is currently installed."""
-    return _FINDER_INSTALLED
+    """Return True if the Spark post-import hooks and finder are installed."""
+    return _FINDER_INSTALLED and (_PYFUNC_MODULE, patch_pyfunc) in _REGISTERED_HOOKS
 
 
 def _run_hook_safely(
@@ -59,6 +66,24 @@ def _run_hook_safely(
             module.__name__,
             exc_info=True,
         )
+
+
+def _wrap_spec_loader(
+    spec: importlib.machinery.ModuleSpec, fullname: str
+) -> importlib.machinery.ModuleSpec:
+    # _PostImportLoader delegates via PEP 451 exec_module(); skip wrapping
+    # legacy PEP 302 load_module()-only loaders so imports do not fail.
+    if spec.loader is not None and not isinstance(spec.loader, _PostImportLoader):
+        if callable(getattr(spec.loader, "exec_module", None)):
+            spec.loader = _PostImportLoader(spec.loader, fullname)
+        else:
+            _logger.debug(
+                "Skipping Managed MLflow post-import hook for %s: "
+                "loader %r does not implement exec_module.",
+                fullname,
+                spec.loader,
+            )
+    return spec
 
 
 class _PostImportFinder(importlib.abc.MetaPathFinder):
@@ -94,10 +119,9 @@ class _PostImportFinder(importlib.abc.MetaPathFinder):
                 spec: importlib.machinery.ModuleSpec | None = find_spec(
                     fullname, path, target
                 )
-                if spec is not None and spec.loader is not None:
-                    if not isinstance(spec.loader, _PostImportLoader):
-                        spec.loader = _PostImportLoader(spec.loader, fullname)
-                    return spec
+                if spec is None or spec.loader is None:
+                    continue
+                return _wrap_spec_loader(spec, fullname)
             return None
         finally:
             active.discard(fullname)
@@ -127,7 +151,7 @@ class _PostImportLoader(importlib.abc.Loader):
 
 def when_imported(fullname: str, callback: Callable[[types.ModuleType], None]) -> None:
     """Invoke ``callback(module)`` now if initialized, or on import completion."""
-    global _FINDER_INSTALLED, _HOOK_TARGETS
+    global _FINDER_INSTALLED, _HOOK_TARGETS, _REGISTERED_HOOKS
     call_now: types.ModuleType | None = None
     with _HOOK_LOCK:
         if not _FINDER_INSTALLED:
@@ -136,7 +160,8 @@ def when_imported(fullname: str, callback: Callable[[types.ModuleType], None]) -
         callbacks = _HOOKS.setdefault(fullname, [])
         if callback not in callbacks:
             callbacks.append(callback)
-        _HOOK_TARGETS = frozenset(_HOOKS)
+            _HOOK_TARGETS = frozenset(_HOOKS)
+            _REGISTERED_HOOKS = _REGISTERED_HOOKS | {(fullname, callback)}
         loaded = sys.modules.get(fullname)
         if isinstance(loaded, types.ModuleType):
             call_now = loaded
@@ -147,17 +172,27 @@ def when_imported(fullname: str, callback: Callable[[types.ModuleType], None]) -
 def install_spark_hooks() -> None:
     """Install lazy post-import hooks for MLflow PyFunc."""
     try:
-        when_imported("mlflow.pyfunc", patch_pyfunc)
+        # Lock-free hot path: skip when_imported() once registered, unless
+        # mlflow.pyfunc is loaded with an unpatched spark_udf (e.g., imported
+        # via a skipped legacy loader or replaced in sys.modules).
+        if hooks_installed():
+            loaded = sys.modules.get(_PYFUNC_MODULE)
+            if not isinstance(loaded, types.ModuleType) or is_patched(
+                getattr(loaded, "spark_udf", None)
+            ):
+                return
+        when_imported(_PYFUNC_MODULE, patch_pyfunc)
     except Exception:
         _logger.debug("Failed to install Spark hooks", exc_info=True)
 
 
 def reset_spark_hooks_for_testing() -> None:
     """Restore patched MLflow callables and clear global hook state."""
-    global _FINDER_INSTALLED, _HOOK_TARGETS
+    global _FINDER_INSTALLED, _HOOK_TARGETS, _REGISTERED_HOOKS
     with _HOOK_LOCK:
         _HOOKS.clear()
         _HOOK_TARGETS = frozenset()
+        _REGISTERED_HOOKS = frozenset()
         applied = list(reversed(_APPLIED_PATCHES))
         _APPLIED_PATCHES.clear()
         sys.meta_path[:] = [
@@ -343,7 +378,15 @@ def _build_spark_udf_wrapper(
 def patch_pyfunc(module: types.ModuleType) -> None:
     """Install hooks on ``mlflow.pyfunc`` (idempotent)."""
     original_udf = getattr(module, "spark_udf", None)
-    if not callable(original_udf) or is_patched(original_udf):
+    if is_patched(original_udf):
+        return
+    if not callable(original_udf):
+        _logger.debug(
+            "Skipping Managed MLflow spark_udf hook on %s: "
+            "spark_udf attribute is %s (not callable).",
+            getattr(module, "__name__", repr(module)),
+            type(original_udf).__name__,
+        )
         return
 
     udf_signature = inspect.signature(original_udf)

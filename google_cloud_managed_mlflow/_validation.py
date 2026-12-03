@@ -141,12 +141,22 @@ def _parse_validated_endpoint_url(raw_url: str) -> _EndpointOrigin:
     return _EndpointOrigin(scheme, hostname, effective_port)
 
 
-def _resolve_endpoint_override() -> tuple[str, _EndpointOrigin] | None:
+def _parse_endpoint_override() -> tuple[str, _EndpointOrigin] | None:
+    """Read and validate MLFLOW_GCP_ENDPOINT_OVERRIDE, or return None if unset.
+
+    Strips only ASCII spaces so control characters and non-space whitespace
+    (e.g., '\\t', '\\n') reach _parse_validated_endpoint_url() and raise
+    MlflowException rather than being silently ignored (bpo-43882).
+    """
     raw = os.environ.get(ENDPOINT_OVERRIDE_ENV_VAR, "").strip(" ")
     if not raw:
         return None
+    return raw, _parse_validated_endpoint_url(raw)
+
+
+def _resolve_endpoint_override() -> tuple[str, _EndpointOrigin] | None:
     try:
-        return raw, _parse_validated_endpoint_url(raw)
+        return _parse_endpoint_override()
     except MlflowException:
         return None
 

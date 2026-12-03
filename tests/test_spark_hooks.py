@@ -569,12 +569,15 @@ def test_run_hook_safely_and_install_resilience(
     assert "dummy_mod" in caplog.text
 
     # install_spark_hooks swallows internal errors gracefully
-    monkeypatch.setattr(
-        hooks,
-        "when_imported",
-        unittest.mock.MagicMock(side_effect=RuntimeError("boom")),
-    )
-    install_spark_hooks()
+    hooks.reset_spark_hooks_for_testing()
+    caplog.clear()
+    broken_when_imported = unittest.mock.MagicMock(side_effect=RuntimeError("boom"))
+    monkeypatch.setattr(hooks, "when_imported", broken_when_imported)
+    with caplog.at_level(logging.DEBUG, logger=hooks.__name__):
+        install_spark_hooks()
+    broken_when_imported.assert_called_once_with("mlflow.pyfunc", hooks.patch_pyfunc)
+    assert not hooks.hooks_installed()
+    assert "Failed to install Spark hooks" in caplog.text
 
 
 def test_patch_hooks_are_idempotent_and_reset_restores() -> None:
@@ -595,6 +598,152 @@ def test_patch_hooks_are_idempotent_and_reset_restores() -> None:
 
     install_spark_hooks()
     assert hooks.is_patched(mlflow.pyfunc.spark_udf)
+
+
+def test_when_imported_no_redundant_frozenset_on_duplicate() -> None:
+    """Duplicate (fullname, callback) preserves _HOOK_TARGETS and _REGISTERED_HOOKS."""
+    hooks.reset_spark_hooks_for_testing()
+    mod_name = "_spark_hooks_dedup_target"
+
+    def _cb(_mod: types.ModuleType) -> None:
+        pass
+
+    hooks.when_imported(mod_name, _cb)
+    first_targets = hooks._HOOK_TARGETS
+    first_registered = hooks._REGISTERED_HOOKS
+    hooks.when_imported(mod_name, _cb)
+    assert len(hooks._HOOKS[mod_name]) == 1
+    assert hooks._HOOK_TARGETS is first_targets
+    assert hooks._REGISTERED_HOOKS is first_registered
+
+
+def test_install_spark_hooks_unrelated_registration_does_not_skip_install() -> None:
+    """Unrelated when_imported() leaves hooks_installed() False and does not skip."""
+    hooks.reset_spark_hooks_for_testing()
+    hooks.when_imported("_spark_hooks_unrelated_mod", lambda _m: None)
+    assert not hooks.hooks_installed()
+
+    with unittest.mock.patch.object(
+        hooks, "when_imported", wraps=hooks.when_imported
+    ) as spy_when:
+        install_spark_hooks()
+        spy_when.assert_called_once_with("mlflow.pyfunc", hooks.patch_pyfunc)
+    assert hooks.hooks_installed()
+    assert hooks.is_patched(mlflow.pyfunc.spark_udf)
+
+
+def test_install_spark_hooks_fast_path_when_settled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated install_spark_hooks() takes lock-free fast path when settled."""
+    install_spark_hooks()
+    assert hooks.hooks_installed()
+    assert hooks.is_patched(mlflow.pyfunc.spark_udf)
+
+    with unittest.mock.patch.object(hooks, "when_imported") as mock_when:
+        install_spark_hooks()
+        mock_when.assert_not_called()
+
+    monkeypatch.delitem(sys.modules, "mlflow.pyfunc")
+    with unittest.mock.patch.object(hooks, "when_imported") as mock_when:
+        install_spark_hooks()
+        mock_when.assert_not_called()
+
+
+def test_install_spark_hooks_falls_through_for_unpatched_pyfunc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fast path falls through if mlflow.pyfunc has an unpatched spark_udf."""
+    install_spark_hooks()
+    fake_pyfunc = types.ModuleType("mlflow.pyfunc")
+    fake_pyfunc.spark_udf = lambda *_a, **_kw: "unpatched"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlflow.pyfunc", fake_pyfunc)
+
+    with unittest.mock.patch.object(
+        hooks, "when_imported", wraps=hooks.when_imported
+    ) as spy_fallthrough:
+        install_spark_hooks()
+        spy_fallthrough.assert_called_once_with("mlflow.pyfunc", hooks.patch_pyfunc)
+    assert hooks.is_patched(fake_pyfunc.spark_udf)
+
+
+def test_post_import_finder_skips_legacy_load_module_only_loader(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy loaders implementing only load_module() import without AttributeError."""
+    mod_name = "_spark_hooks_legacy_load_module_only"
+
+    class _LegacyLoader(importlib.abc.Loader):
+        def load_module(self, fullname: str) -> types.ModuleType:
+            mod = sys.modules.setdefault(fullname, types.ModuleType(fullname))
+            mod.__loader__ = self
+            mod.LEGACY_VALUE = 99  # type: ignore[attr-defined]
+            return mod
+
+    class _LegacyFinder(importlib.abc.MetaPathFinder):
+        def find_spec(
+            self,
+            fullname: str,
+            path: Any,
+            target: types.ModuleType | None = None,
+        ) -> importlib.machinery.ModuleSpec | None:
+            if fullname == mod_name:
+                return importlib.machinery.ModuleSpec(fullname, _LegacyLoader())
+            return None
+
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    hooks.reset_spark_hooks_for_testing()
+    install_spark_hooks()
+    sys.meta_path.insert(1, _LegacyFinder())
+
+    invoked: list[types.ModuleType] = []
+    hooks.when_imported(mod_name, invoked.append)
+    with caplog.at_level(logging.DEBUG, logger=hooks.__name__):
+        imported = importlib.import_module(mod_name)
+    assert imported.LEGACY_VALUE == 99
+    assert invoked == []
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.DEBUG
+    assert "does not implement exec_module" in caplog.records[0].message
+    assert mod_name in caplog.records[0].message
+
+
+@pytest.mark.parametrize(
+    ("mod_name", "spark_udf_attr", "has_attr", "expected_type"),
+    [
+        ("no_udf_debug", None, False, "NoneType"),
+        ("str_udf_debug", "not-a-func", True, "str"),
+    ],
+)
+def test_patch_pyfunc_logs_debug_when_spark_udf_not_callable(
+    caplog: pytest.LogCaptureFixture,
+    mod_name: str,
+    spark_udf_attr: Any,
+    has_attr: bool,
+    expected_type: str,
+) -> None:
+    """patch_pyfunc logs DEBUG when spark_udf is missing or non-callable."""
+    mod = types.ModuleType(mod_name)
+    if has_attr:
+        mod.spark_udf = spark_udf_attr  # type: ignore[attr-defined]
+    with caplog.at_level(logging.DEBUG, logger=hooks.__name__):
+        hooks.patch_pyfunc(mod)
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.DEBUG
+    assert mod_name in caplog.records[0].message
+    assert f"{expected_type} (not callable)" in caplog.records[0].message
+
+
+def test_patch_pyfunc_silent_when_already_patched(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """patch_pyfunc emits no debug log when spark_udf is already patched."""
+    patched_mod = _make_patched_pyfunc(lambda *_a, **_kw: "ok")
+    with caplog.at_level(logging.DEBUG, logger=hooks.__name__):
+        hooks.patch_pyfunc(patched_mod)
+    assert caplog.records == []
 
 
 # ---------------------------------------------------------------------------
