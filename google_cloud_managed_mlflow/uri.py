@@ -1137,14 +1137,56 @@ def resolve_effective_registry_uri(
     it falls back to the global tracking URI, which would mask a per-call
     ``tracking_uri`` passed explicitly by the caller.
     """
+    if registry_uri:
+        return registry_uri
+
     import mlflow.tracking._model_registry.utils as mr_utils
 
-    if registry_uri or os.environ.get("MLFLOW_REGISTRY_URI"):
-        return get_effective_registry_uri(registry_uri)
     ctx_fn = getattr(mr_utils, "_get_registry_uri_from_context", None)
-    explicit_ctx_uri = (ctx_fn() if callable(ctx_fn) else None) or getattr(
-        mr_utils, "_registry_uri", None
-    )
-    if explicit_ctx_uri and isinstance(explicit_ctx_uri, str):
-        return explicit_ctx_uri
+    if callable(ctx_fn):
+        try:
+            ctx_uri = ctx_fn()
+            if isinstance(ctx_uri, str) and ctx_uri:
+                return ctx_uri
+        except Exception:
+            _logger.debug("MLflow registry URI context lookup failed.", exc_info=True)
+
+    raw_registry_uri = getattr(mr_utils, "_registry_uri", None)
+    if isinstance(raw_registry_uri, str):
+        return raw_registry_uri or effective_tracking_uri
+
+    env_registry_uri = os.environ.get("MLFLOW_REGISTRY_URI", "")
+    if env_registry_uri:
+        return env_registry_uri
+
     return effective_tracking_uri
+
+
+class ManagedUriResolution(NamedTuple):
+    """Effective tracking and registry URIs and whether either targets GCP."""
+
+    tracking_uri: str
+    registry_uri: str
+    is_managed: bool
+
+
+def resolve_managed_uris(
+    tracking_uri: str | None = None,
+    registry_uri: str | None = None,
+) -> ManagedUriResolution:
+    """Return effective tracking/registry URIs and whether either targets GCP."""
+    try:
+        eff_tracking = get_effective_tracking_uri(tracking_uri)
+        eff_registry = resolve_effective_registry_uri(registry_uri, eff_tracking)
+    except MlflowException:
+        return ManagedUriResolution("", "", False)
+    managed = is_gcp_tracking_uri(eff_tracking) or is_gcp_registry_uri(eff_registry)
+    return ManagedUriResolution(eff_tracking, eff_registry, managed)
+
+
+def is_gcp_context(
+    tracking_uri: str | None = None,
+    registry_uri: str | None = None,
+) -> bool:
+    """Return True if effective tracking or registry URIs target Managed MLflow."""
+    return resolve_managed_uris(tracking_uri, registry_uri)[2]

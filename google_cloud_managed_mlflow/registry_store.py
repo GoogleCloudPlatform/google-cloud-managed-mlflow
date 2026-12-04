@@ -980,6 +980,27 @@ def _get_registry_store_cls() -> type[Any]:
     return _REGISTRY_STORE_CLS
 
 
+# Default to v1alpha when store_uri cannot be validated/parsed because Managed
+# MLflow registries are currently exposed under the v1alpha API surface.
+_FALLBACK_REGISTRY_URI_EXAMPLE = (
+    "https://mlflow.googleapis.com/v1alpha/projects/<project>/"
+    "locations/<location>/registries/<registry>"
+)
+
+
+def _example_registry_uri(store_uri: str) -> str:
+    """Return a registry URI example matching the namespace URI's endpoint."""
+    from mlflow.exceptions import MlflowException
+
+    from google_cloud_managed_mlflow.uri import parse_gcp_uri
+
+    try:
+        parsed = parse_gcp_uri(store_uri)
+    except MlflowException:
+        return _FALLBACK_REGISTRY_URI_EXAMPLE
+    return f"{parsed.api_root}/{parsed.parent}/registries/<registry>"
+
+
 def raise_for_namespace_as_registry_uri(store_uri: str) -> NoReturn:
     """Raise an MlflowException explaining that a namespace URI cannot be used
     as a registry URI.
@@ -990,10 +1011,14 @@ def raise_for_namespace_as_registry_uri(store_uri: str) -> NoReturn:
     raise MlflowException(
         f"The provided URI '{store_uri}' is a Managed MLflow tracking "
         "namespace URI, not a model registry URI. Managed MLflow requires "
-        "a dedicated model registry URI (e.g., "
-        "'https://mlflow.googleapis.com/v1/projects/<project>/"
-        "locations/<location>/registries/<registry>'). "
-        "Please configure MLFLOW_REGISTRY_URI or pass registry_uri explicitly.",
+        f"a dedicated model registry URI (e.g., '{_example_registry_uri(store_uri)}'). "
+        "Please configure MLFLOW_REGISTRY_URI or pass registry_uri explicitly. "
+        "If this is raised inside a Spark executor or custom UDF (for example "
+        "when using an older client plugin or loading a models:/ URI inside a "
+        "custom pandas_udf under Spark Connect), set MLFLOW_REGISTRY_URI in the "
+        "executor environment or pass "
+        "extra_env={'MLFLOW_REGISTRY_URI': '<registry URI>'} to "
+        "mlflow.pyfunc.spark_udf().",
         error_code=INVALID_PARAMETER_VALUE,
     )
 
@@ -1017,6 +1042,9 @@ def build_registry_store(
 
         return _get_rest_store(store_uri, **kwargs)
 
+    from google_cloud_managed_mlflow.spark import install_spark_hooks
+
+    install_spark_hooks()
     cls = _get_registry_store_cls()
     return cls(store_uri=store_uri, tracking_uri=tracking_uri, **kwargs)
 
@@ -1027,6 +1055,9 @@ def ensure_registry_store_registered() -> bool:
     Registers https under model registry store registry if present, ensures
     Google Cloud auth provider is registered, and hardens the request session.
     """
+    from google_cloud_managed_mlflow.spark import install_spark_hooks
+
+    install_spark_hooks()
     try:
         from google_cloud_managed_mlflow import auth
 
@@ -1041,10 +1072,10 @@ def ensure_registry_store_registered() -> bool:
         elif hasattr(reg_utils, "_model_registry_store_registry"):
             registry = reg_utils._model_registry_store_registry
 
-        if registry is not None:
-            registry.register("https", build_registry_store)
-            return True
-        return False
+        if registry is None:
+            return False
+        registry.register("https", build_registry_store)
+        return True
     except Exception:
         return False
 
@@ -1055,6 +1086,10 @@ def __getattr__(name: str) -> Any:
         return _get_registry_store_cls()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+
+from google_cloud_managed_mlflow.spark import install_spark_hooks  # noqa: E402
+
+install_spark_hooks()
 
 if "mlflow" in sys.modules:
     ensure_registry_store_registered()

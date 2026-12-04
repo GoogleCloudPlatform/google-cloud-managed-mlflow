@@ -29,6 +29,7 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _GOOGLEAPIS_DOMAIN_SUFFIX = ".googleapis.com"
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _UNBRACKETED_HOST_RE = re.compile(r"^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$")
+ENDPOINT_OVERRIDE_ENV_VAR = "MLFLOW_GCP_ENDPOINT_OVERRIDE"
 
 
 class _EndpointOrigin(NamedTuple):
@@ -140,6 +141,48 @@ def _parse_validated_endpoint_url(raw_url: str) -> _EndpointOrigin:
     return _EndpointOrigin(scheme, hostname, effective_port)
 
 
+def _parse_endpoint_override() -> tuple[str, _EndpointOrigin] | None:
+    """Read and validate MLFLOW_GCP_ENDPOINT_OVERRIDE, or return None if unset.
+
+    Strips only ASCII spaces so control characters and non-space whitespace
+    (e.g., '\\t', '\\n') reach _parse_validated_endpoint_url() and raise
+    MlflowException rather than being silently ignored (bpo-43882).
+    """
+    raw = os.environ.get(ENDPOINT_OVERRIDE_ENV_VAR, "").strip(" ")
+    if not raw:
+        return None
+    return raw, _parse_validated_endpoint_url(raw)
+
+
+def _resolve_endpoint_override() -> tuple[str, _EndpointOrigin] | None:
+    try:
+        return _parse_endpoint_override()
+    except MlflowException:
+        return None
+
+
+def get_matching_endpoint_override(*uris: str) -> str:
+    """Return the validated endpoint override if any URI matches its origin.
+
+    Returns ``""`` when the override environment variable is unset, empty,
+    contains control characters or leading/trailing non-space whitespace,
+    fails endpoint URL policy validation, or does not match any provided URI.
+    """
+    resolved = _resolve_endpoint_override()
+    if resolved is None:
+        return ""
+    raw_override, override_origin = resolved
+    for candidate in uris:
+        if not candidate:
+            continue
+        try:
+            if _parse_validated_endpoint_url(candidate) == override_origin:
+                return raw_override
+        except MlflowException:
+            continue
+    return ""
+
+
 def _is_allowed_destination(origin: _EndpointOrigin) -> bool:
     """Return True if origin is an allowed Google Cloud or override destination."""
     if (
@@ -150,12 +193,5 @@ def _is_allowed_destination(origin: _EndpointOrigin) -> bool:
     ):
         return True
 
-    override_raw = os.environ.get("MLFLOW_GCP_ENDPOINT_OVERRIDE", "").strip(" ")
-    if override_raw:
-        try:
-            override_origin = _parse_validated_endpoint_url(override_raw)
-        except MlflowException:
-            return False
-        return origin == override_origin
-
-    return False
+    resolved = _resolve_endpoint_override()
+    return resolved is not None and origin == resolved[1]

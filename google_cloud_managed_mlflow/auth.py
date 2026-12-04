@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import ssl
@@ -40,6 +41,7 @@ from mlflow.tracking.request_auth.abstract_request_auth_provider import (
 from google_cloud_managed_mlflow._validation import (
     _contains_control_chars,
     _is_allowed_destination,
+    _parse_endpoint_override,
     _parse_validated_endpoint_url,
 )
 
@@ -120,29 +122,35 @@ def _is_tls_verification_disabled(verify: Any) -> bool:
 def _is_gcp_request_url(url: str | None) -> bool:
     """Return True if url targets a Google Cloud or override endpoint.
 
-    Fails closed: if parsing fails, returns True so that transport security
-    and TLS checks are never bypassed on malformed or ambiguous URLs.
+    Fails closed: if URL parsing fails or MLFLOW_GCP_ENDPOINT_OVERRIDE is
+    malformed/disallowed, returns True so transport security and TLS checks
+    are never bypassed.
     """
     if not url:
         return False
     try:
         parsed = urllib.parse.urlsplit(url)
-        hostname = (parsed.hostname or "").lower()
+        raw_hostname = (parsed.hostname or "").lower()
+        if not raw_hostname:
+            return False
+        if "[" in parsed.netloc or "]" in parsed.netloc:
+            if "%" in raw_hostname:
+                return True
+            hostname = ipaddress.IPv6Address(raw_hostname).compressed
+        else:
+            hostname = raw_hostname.rstrip(".")
+            if not hostname:
+                return True
     except Exception:
         # Fail closed on unparseable URLs so TLS verification is not bypassed
         return True
 
-    if not hostname:
-        return False
-
-    override = os.environ.get("MLFLOW_GCP_ENDPOINT_OVERRIDE", "").strip()
-    if override:
-        try:
-            override_host = (urllib.parse.urlsplit(override).hostname or "").lower()
-            if override_host and hostname == override_host:
-                return True
-        except Exception:
-            return True
+    try:
+        resolved = _parse_endpoint_override()
+    except MlflowException:
+        return True
+    if resolved is not None and hostname == resolved[1].hostname:
+        return True
 
     return hostname == "googleapis.com" or hostname.endswith(".googleapis.com")
 
@@ -560,6 +568,9 @@ class GoogleCloudAuthProvider(RequestAuthProvider):
 
     def get_auth(self) -> GoogleCloudBearerAuth:
         """Return the GoogleCloudBearerAuth instance."""
+        from google_cloud_managed_mlflow.spark import install_spark_hooks
+
+        install_spark_hooks()
         return GoogleCloudBearerAuth.get_instance()
 
 
@@ -577,6 +588,9 @@ def ensure_auth_provider_registered() -> bool:
     Returns True when the provider is present or newly registered, or False if
     MLflow's request_auth registry internals are unavailable.
     """
+    from google_cloud_managed_mlflow.spark import install_spark_hooks
+
+    install_spark_hooks()
     try:
         from mlflow.tracking.request_auth.registry import (
             _request_auth_provider_registry,

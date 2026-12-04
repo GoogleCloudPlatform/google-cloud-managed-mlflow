@@ -1229,10 +1229,13 @@ def test_is_gcp_request_url_fail_closed_and_resolution(
 ) -> None:
     from google_cloud_managed_mlflow.auth import _is_gcp_request_url
 
-    # Standard Google Cloud hosts
+    monkeypatch.delenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", raising=False)
+
+    # Standard Google Cloud hosts (including trailing-dot FQDN)
     assert _is_gcp_request_url("https://mlflow.googleapis.com/v1/projects/p") is True
     assert _is_gcp_request_url("https://us-central1-mlflow.googleapis.com/v1") is True
     assert _is_gcp_request_url("https://googleapis.com/test") is True
+    assert _is_gcp_request_url("https://MLFLOW.GOOGLEAPIS.COM./api/2.0") is True
 
     # Non-GCP hosts
     assert _is_gcp_request_url("https://custom-mlflow.internal:5000/api/2.0") is False
@@ -1240,10 +1243,52 @@ def test_is_gcp_request_url_fail_closed_and_resolution(
     assert _is_gcp_request_url("") is False
     assert _is_gcp_request_url(None) is False
 
-    # Malformed URL fails closed (returns True)
+    # Malformed, dot-only, and IPv6 zone-ID URLs fail closed (returns True)
     assert _is_gcp_request_url("https://[invalid-ipv6/path") is True
+    assert _is_gcp_request_url("https://.../api") is True
+    assert _is_gcp_request_url("https://[::1%25eth0]:8443/api") is True
 
-    # Override endpoint matching
+    # Override endpoint matching (exact, space-padded, trailing-dot, IPv6 canonical)
     monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", "https://localhost:8080")
     assert _is_gcp_request_url("https://localhost:8080/api/2.0") is True
     assert _is_gcp_request_url("https://otherhost:8080/api/2.0") is False
+
+    monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", "  https://localhost:8080  ")
+    assert _is_gcp_request_url("https://localhost:8080/api/2.0") is True
+    assert _is_gcp_request_url("https://otherhost:8080/api/2.0") is False
+
+    monkeypatch.setenv(
+        "MLFLOW_GCP_ENDPOINT_OVERRIDE", "https://custom-gateway.example.com.:8443"
+    )
+    assert (
+        _is_gcp_request_url("https://custom-gateway.example.com.:8443/api/2.0") is True
+    )
+    assert (
+        _is_gcp_request_url("https://custom-gateway.example.com:8443/api/2.0") is True
+    )
+
+    monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", "https://[::1]:8443")
+    assert _is_gcp_request_url("https://[0:0:0:0:0:0:0:1]:8443/api/2.0") is True
+
+    # Spaces-only override is treated as unset
+    monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", "   ")
+    assert _is_gcp_request_url("https://otherhost:8080/api/2.0") is False
+
+
+@pytest.mark.parametrize(
+    "bad_override",
+    [
+        "https://localhost:8080\n",
+        "\t",
+        "http://evil.example.com",
+        "https://[invalid",
+    ],
+)
+def test_is_gcp_request_url_invalid_override_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_override: str,
+) -> None:
+    from google_cloud_managed_mlflow.auth import _is_gcp_request_url
+
+    monkeypatch.setenv("MLFLOW_GCP_ENDPOINT_OVERRIDE", bad_override)
+    assert _is_gcp_request_url("https://otherhost:8080/api/2.0") is True
