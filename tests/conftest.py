@@ -51,6 +51,25 @@ def _reset_plugin_caches() -> None:
 
         reset_spark_hooks_for_testing()
 
+    if "google_cloud_managed_mlflow._run_url_hook" in sys.modules:
+        from google_cloud_managed_mlflow._run_url_hook import (
+            reset_run_url_hook_for_testing,
+        )
+
+        reset_run_url_hook_for_testing()
+
+    # Unpatching TrackingServiceClient._log_url between tests requires clearing
+    # MLflow's store LRU cache so subsequent tests reusing the same Managed MLflow
+    # URI re-run GcpTrackingRestStore.__init__() and re-install the hook.
+    if "mlflow.tracking._tracking_service.utils" in sys.modules:
+        import mlflow.tracking._tracking_service.utils as tr_utils
+
+        registry = getattr(tr_utils, "_tracking_store_registry", None)
+        cached_getter = getattr(registry, "_get_store_with_resolved_uri", None)
+        cache_clear = getattr(cached_getter, "cache_clear", None)
+        if callable(cache_clear):
+            cache_clear()
+
 
 @pytest.fixture(autouse=True)
 def _reset_plugin_global_caches() -> Generator[None, None, None]:
