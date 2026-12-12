@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 if TYPE_CHECKING:
     from mlflow.store.tracking.rest_store import RestStore
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from google_cloud_managed_mlflow.uri import ParsedGcpUri
 
     class GcpTrackingRestStore(RestStore):
+        _is_gcp_tracking_store: ClassVar[bool]
         store_uri: str
         artifact_uri: str | None
         parsed_uri: ParsedGcpUri
@@ -409,6 +410,10 @@ def _build_tracking_store_class() -> type[Any]:
     class GcpTrackingRestStore(RestStore):
         """Tracking REST store implementation for Google Cloud Managed MLflow."""
 
+        # Read via type(store) by _run_url_hook to scope patching across
+        # tracking-store class-cache resets without touching non-GCP stores.
+        _is_gcp_tracking_store: ClassVar[bool] = True
+
         def __init__(
             self,
             store_uri: str | None = None,
@@ -437,6 +442,11 @@ def _build_tracking_store_class() -> type[Any]:
             auth.harden_mlflow_request_session()
             super_init: Any = super().__init__
             super_init(get_host_creds=self.get_host_creds)
+            # Intentionally deferred to __init__ so non-GCP-only processes
+            # never patch TrackingServiceClient._log_url.
+            from google_cloud_managed_mlflow._run_url_hook import install_run_url_hook
+
+            install_run_url_hook()
 
         def get_host_creds(self) -> Any:
             """Validate transport security and return Google Cloud host credentials."""
