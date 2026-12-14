@@ -31,6 +31,7 @@ _logger = logging.getLogger(__name__)
 
 PATCH_MARKER = "__mlflow_gcp_spark_patched__"
 _PYFUNC_MODULE = "mlflow.pyfunc"
+_SPARK_MODULE = "mlflow.spark"
 # Non-reentrant lock serializing mutations to _HOOKS, _HOOK_TARGETS,
 # _REGISTERED_HOOKS, _APPLIED_PATCHES, _FINDER_INSTALLED, and atomic
 # attribute patching. Fast-path readers (find_spec, hooks_installed,
@@ -50,7 +51,11 @@ _FIND_SPEC_STATE = threading.local()
 
 def hooks_installed() -> bool:
     """Return True if the Spark post-import hooks and finder are installed."""
-    return _FINDER_INSTALLED and (_PYFUNC_MODULE, patch_pyfunc) in _REGISTERED_HOOKS
+    return (
+        _FINDER_INSTALLED
+        and (_PYFUNC_MODULE, patch_pyfunc) in _REGISTERED_HOOKS
+        and (_SPARK_MODULE, patch_spark) in _REGISTERED_HOOKS
+    )
 
 
 def _run_hook_safely(
@@ -170,18 +175,23 @@ def when_imported(fullname: str, callback: Callable[[types.ModuleType], None]) -
 
 
 def install_spark_hooks() -> None:
-    """Install lazy post-import hooks for MLflow PyFunc."""
+    """Install lazy post-import hooks for MLflow PyFunc and Spark."""
     try:
         # Lock-free hot path: skip when_imported() once registered, unless
-        # mlflow.pyfunc is loaded with an unpatched spark_udf (e.g., imported
-        # via a skipped legacy loader or replaced in sys.modules).
+        # mlflow.pyfunc or mlflow.spark is loaded with an unpatched callable.
         if hooks_installed():
-            loaded = sys.modules.get(_PYFUNC_MODULE)
-            if not isinstance(loaded, types.ModuleType) or is_patched(
-                getattr(loaded, "spark_udf", None)
-            ):
+            pyfunc_mod = sys.modules.get(_PYFUNC_MODULE)
+            spark_mod = sys.modules.get(_SPARK_MODULE)
+            pyfunc_ok = not isinstance(pyfunc_mod, types.ModuleType) or is_patched(
+                getattr(pyfunc_mod, "spark_udf", None)
+            )
+            spark_ok = not isinstance(spark_mod, types.ModuleType) or is_patched(
+                getattr(spark_mod, "load_model", None)
+            )
+            if pyfunc_ok and spark_ok:
                 return
         when_imported(_PYFUNC_MODULE, patch_pyfunc)
+        when_imported(_SPARK_MODULE, patch_spark)
     except Exception:
         _logger.debug("Failed to install Spark hooks", exc_info=True)
 
@@ -392,3 +402,152 @@ def patch_pyfunc(module: types.ModuleType) -> None:
     udf_signature = inspect.signature(original_udf)
     wrapper = _build_spark_udf_wrapper(original_udf, udf_signature)
     patch_attr(module, "spark_udf", wrapper, original_udf)
+
+
+# ---------------------------------------------------------------------- mlflow.spark
+
+
+def _resolve_underlying_gs_uri(model_uri: str) -> str | None:
+    """Resolve ``models:/``, ``runs:/``, or ``gs://`` URIs to canonical ``gs://``."""
+    from mlflow.store.artifact.models_artifact_repo import ModelsArtifactRepository
+    from mlflow.store.artifact.runs_artifact_repo import RunsArtifactRepository
+
+    uri = model_uri
+    for _ in range(4):
+        if uri.startswith("gs://"):
+            return uri
+        if uri.startswith("models:/"):
+            resolved = ModelsArtifactRepository.get_underlying_uri(uri)
+            if not isinstance(resolved, str):
+                return None
+            uri = resolved
+        elif uri.startswith("runs:/"):
+            resolved = RunsArtifactRepository.get_underlying_uri(uri)
+            if not isinstance(resolved, str):
+                return None
+            uri = resolved
+        else:
+            return None
+    return uri if uri.startswith("gs://") else None
+
+
+def _read_spark_model_data_subpath(model_uri: str) -> str:
+    """Download only ``MLmodel`` and return ``flavors.spark.model_data``."""
+    import importlib
+
+    import mlflow
+
+    yaml_mod = importlib.import_module("yaml")
+    mlmodel_local: str = mlflow.artifacts.download_artifacts(
+        artifact_uri=f"{model_uri.rstrip('/')}/MLmodel"
+    )
+    with open(mlmodel_local, encoding="utf-8") as f:
+        mlmodel_meta = yaml_mod.safe_load(f) or {}
+    if not isinstance(mlmodel_meta, Mapping):
+        return "sparkml"
+    flavors = mlmodel_meta.get("flavors")
+    if not isinstance(flavors, Mapping):
+        return "sparkml"
+    spark_flavor = flavors.get("spark")
+    if not isinstance(spark_flavor, Mapping):
+        return "sparkml"
+    model_data = spark_flavor.get("model_data", "sparkml")
+    return model_data if isinstance(model_data, str) and model_data else "sparkml"
+
+
+def _build_spark_load_model_wrapper(
+    original_load_model: Callable[..., Any],
+) -> Callable[..., Any]:
+    @functools.wraps(original_load_model)
+    def load_model(
+        model_uri: str,
+        dfs_tmpdir: str | None = None,
+        dst_path: str | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        from google_cloud_managed_mlflow.uri import resolve_managed_uris
+
+        eff_tracking, eff_registry, managed = resolve_managed_uris()
+        if (
+            not managed
+            or dfs_tmpdir is not None
+            or dst_path is not None
+            or args
+            or kwargs
+        ):
+            if args:
+                return original_load_model(
+                    model_uri, dfs_tmpdir, dst_path, *args, **kwargs
+                )
+            return original_load_model(
+                model_uri,
+                dfs_tmpdir=dfs_tmpdir,
+                dst_path=dst_path,
+                **kwargs,
+            )
+
+        _ensure_managed_registrations(eff_tracking, eff_registry)
+        try:
+            import importlib
+
+            pyspark_sql = importlib.import_module("pyspark.sql")
+            pyspark_ml = importlib.import_module("pyspark.ml")
+            spark_session_cls = getattr(pyspark_sql, "SparkSession", None)
+            pipeline_model_cls = getattr(pyspark_ml, "PipelineModel", None)
+            if spark_session_cls is None or pipeline_model_cls is None:
+                return original_load_model(
+                    model_uri, dfs_tmpdir=dfs_tmpdir, dst_path=dst_path
+                )
+
+            if spark_session_cls.getActiveSession() is None:
+                return original_load_model(
+                    model_uri, dfs_tmpdir=dfs_tmpdir, dst_path=dst_path
+                )
+
+            underlying_gs_uri = _resolve_underlying_gs_uri(model_uri)
+            if underlying_gs_uri is None:
+                return original_load_model(
+                    model_uri, dfs_tmpdir=dfs_tmpdir, dst_path=dst_path
+                )
+
+            model_data_subpath = _read_spark_model_data_subpath(model_uri)
+            sparkml_gs_uri = (
+                f"{underlying_gs_uri.rstrip('/')}/{model_data_subpath.lstrip('/')}"
+            )
+            _logger.info(
+                "Managed MLflow Spark hook: loading PipelineModel directly from %s "
+                "(zero staging copy; fs.defaultFS unchanged).",
+                sparkml_gs_uri,
+            )
+            return pipeline_model_cls.load(sparkml_gs_uri)
+        except Exception:
+            _logger.warning(
+                "Managed MLflow direct GCS load_model hook failed for %s; "
+                "falling back to stock mlflow.spark.load_model.",
+                model_uri,
+                exc_info=True,
+            )
+            return original_load_model(
+                model_uri, dfs_tmpdir=dfs_tmpdir, dst_path=dst_path
+            )
+
+    return load_model
+
+
+def patch_spark(module: types.ModuleType) -> None:
+    """Install direct-GCS load hook on ``mlflow.spark`` (idempotent)."""
+    original_load_model = getattr(module, "load_model", None)
+    if is_patched(original_load_model):
+        return
+    if not callable(original_load_model):
+        _logger.debug(
+            "Skipping Managed MLflow spark.load_model hook on %s: "
+            "load_model attribute is %s (not callable).",
+            getattr(module, "__name__", repr(module)),
+            type(original_load_model).__name__,
+        )
+        return
+
+    wrapper = _build_spark_load_model_wrapper(original_load_model)
+    patch_attr(module, "load_model", wrapper, original_load_model)
