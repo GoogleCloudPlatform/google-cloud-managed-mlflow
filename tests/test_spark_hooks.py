@@ -627,7 +627,13 @@ def test_install_spark_hooks_unrelated_registration_does_not_skip_install() -> N
         hooks, "when_imported", wraps=hooks.when_imported
     ) as spy_when:
         install_spark_hooks()
-        spy_when.assert_called_once_with("mlflow.pyfunc", hooks.patch_pyfunc)
+        spy_when.assert_has_calls(
+            [
+                unittest.mock.call("mlflow.pyfunc", hooks.patch_pyfunc),
+                unittest.mock.call("mlflow.spark", hooks.patch_spark),
+            ]
+        )
+        assert spy_when.call_count == 2
     assert hooks.hooks_installed()
     assert hooks.is_patched(mlflow.pyfunc.spark_udf)
 
@@ -663,7 +669,13 @@ def test_install_spark_hooks_falls_through_for_unpatched_pyfunc(
         hooks, "when_imported", wraps=hooks.when_imported
     ) as spy_fallthrough:
         install_spark_hooks()
-        spy_fallthrough.assert_called_once_with("mlflow.pyfunc", hooks.patch_pyfunc)
+        spy_fallthrough.assert_has_calls(
+            [
+                unittest.mock.call("mlflow.pyfunc", hooks.patch_pyfunc),
+                unittest.mock.call("mlflow.spark", hooks.patch_spark),
+            ]
+        )
+        assert spy_fallthrough.call_count == 2
     assert hooks.is_patched(fake_pyfunc.spark_udf)
 
 
@@ -1282,3 +1294,239 @@ def test_multithreaded_concurrent_patch_install_and_spark_udf(
         fn = fn.__wrapped__
     assert depth == 1
     assert fn is fake_udf
+
+
+# ---------------------------------------------------------------------- mlflow.spark
+
+
+def _make_patched_spark(load_fn: Any) -> types.ModuleType:
+    fake_mod = types.ModuleType("mlflow.spark")
+    fake_mod.load_model = load_fn  # type: ignore[attr-defined]
+    hooks.patch_spark(fake_mod)
+    return fake_mod
+
+
+def _install_fake_pyspark(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    active_session: Any,
+    loaded_uris: list[str],
+    load_error: Exception | None = None,
+) -> None:
+    pyspark_pkg = types.ModuleType("pyspark")
+    pyspark_sql = types.ModuleType("pyspark.sql")
+    pyspark_ml = types.ModuleType("pyspark.ml")
+
+    class FakeSparkSession:
+        @staticmethod
+        def getActiveSession() -> Any:
+            return active_session
+
+    class FakePipelineModel:
+        @staticmethod
+        def load(path: str) -> str:
+            if load_error is not None:
+                raise load_error
+            loaded_uris.append(path)
+            return f"pipeline:{path}"
+
+    pyspark_sql.SparkSession = FakeSparkSession  # type: ignore[attr-defined]
+    pyspark_ml.PipelineModel = FakePipelineModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pyspark", pyspark_pkg)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", pyspark_sql)
+    monkeypatch.setitem(sys.modules, "pyspark.ml", pyspark_ml)
+
+
+def test_spark_load_model_direct_gcs_for_models_and_runs_uris(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """models:/ and runs:/ URIs load directly via PipelineModel.load('gs://...')."""
+    _set_gcp_tracking(monkeypatch)
+    _set_gcp_registry(monkeypatch)
+
+    mlmodel_file = tmp_path / "MLmodel"
+    mlmodel_file.write_text("flavors:\n  spark:\n    model_data: custom_sparkml\n")
+
+    loaded_uris: list[str] = []
+    _install_fake_pyspark(
+        monkeypatch, active_session=object(), loaded_uris=loaded_uris
+    )
+
+    from mlflow.store.artifact.models_artifact_repo import ModelsArtifactRepository
+    from mlflow.store.artifact.runs_artifact_repo import RunsArtifactRepository
+
+    monkeypatch.setattr(
+        ModelsArtifactRepository,
+        "get_underlying_uri",
+        staticmethod(lambda uri: "gs://my-bucket/reg/models/m1/versions/2"),
+    )
+    monkeypatch.setattr(
+        RunsArtifactRepository,
+        "get_underlying_uri",
+        staticmethod(lambda uri: "gs://my-bucket/ns/exp/run1/artifacts/spark_model"),
+    )
+    downloaded_uris: list[str] = []
+
+    def fake_download(artifact_uri: str) -> str:
+        downloaded_uris.append(artifact_uri)
+        return str(mlmodel_file)
+
+    monkeypatch.setattr(mlflow.artifacts, "download_artifacts", fake_download)
+
+    stock_calls: list[Any] = []
+
+    def fake_stock(*a: Any, **kw: Any) -> str:
+        stock_calls.append((a, kw))
+        return "stock"
+
+    fake_mod = _make_patched_spark(fake_stock)
+
+    res_models = fake_mod.load_model("models:/my-model@champion")
+    res_runs = fake_mod.load_model("runs:/run1/spark_model")
+
+    assert res_models == "pipeline:gs://my-bucket/reg/models/m1/versions/2/custom_sparkml"
+    assert (
+        res_runs
+        == "pipeline:gs://my-bucket/ns/exp/run1/artifacts/spark_model/custom_sparkml"
+    )
+    assert loaded_uris == [
+        "gs://my-bucket/reg/models/m1/versions/2/custom_sparkml",
+        "gs://my-bucket/ns/exp/run1/artifacts/spark_model/custom_sparkml",
+    ]
+    assert downloaded_uris == [
+        "models:/my-model@champion/MLmodel",
+        "runs:/run1/spark_model/MLmodel",
+    ]
+    assert stock_calls == []
+
+
+def test_spark_load_model_passthrough_when_dfs_tmpdir_or_unmanaged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit dfs_tmpdir, dst_path, or non-managed context falls through to stock."""
+    stock_calls: list[tuple[Any, Any, Any]] = []
+
+    def fake_stock(
+        model_uri: str,
+        dfs_tmpdir: str | None = None,
+        dst_path: str | None = None,
+    ) -> str:
+        stock_calls.append((model_uri, dfs_tmpdir, dst_path))
+        return "stock-model"
+
+    fake_mod = _make_patched_spark(fake_stock)
+
+    # Non-managed context
+    assert fake_mod.load_model("models:/m@champion") == "stock-model"
+
+    # Managed context with explicit dfs_tmpdir or dst_path
+    _set_gcp_tracking(monkeypatch)
+    assert (
+        fake_mod.load_model("models:/m@champion", dfs_tmpdir="gs://tmp/d")
+        == "stock-model"
+    )
+    assert (
+        fake_mod.load_model("models:/m@champion", dst_path="/tmp/dst")
+        == "stock-model"
+    )
+
+    assert stock_calls == [
+        ("models:/m@champion", None, None),
+        ("models:/m@champion", "gs://tmp/d", None),
+        ("models:/m@champion", None, "/tmp/dst"),
+    ]
+
+
+def test_spark_load_model_passthrough_when_no_active_session_or_non_gcs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falls through to stock when SparkSession is inactive or URI is not gs://."""
+    _set_gcp_tracking(monkeypatch)
+    stock_calls: list[str] = []
+
+    def fake_stock(
+        model_uri: str,
+        dfs_tmpdir: str | None = None,
+        dst_path: str | None = None,
+    ) -> str:
+        stock_calls.append(model_uri)
+        return "stock"
+
+    fake_mod = _make_patched_spark(fake_stock)
+
+    loaded_uris: list[str] = []
+    _install_fake_pyspark(monkeypatch, active_session=None, loaded_uris=loaded_uris)
+    assert fake_mod.load_model("gs://my-bucket/model") == "stock"
+
+    _install_fake_pyspark(
+        monkeypatch, active_session=object(), loaded_uris=loaded_uris
+    )
+    assert fake_mod.load_model("s3://other-bucket/model") == "stock"
+    assert loaded_uris == []
+    assert stock_calls == ["gs://my-bucket/model", "s3://other-bucket/model"]
+
+
+def test_spark_load_model_falls_back_to_stock_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Errors during direct GCS load log a warning and fall back to stock load_model."""
+    _set_gcp_tracking(monkeypatch)
+    mlmodel_file = tmp_path / "MLmodel"
+    mlmodel_file.write_text("flavors:\n  spark:\n    model_data: sparkml\n")
+    monkeypatch.setattr(
+        mlflow.artifacts, "download_artifacts", lambda artifact_uri: str(mlmodel_file)
+    )
+
+    loaded_uris: list[str] = []
+    _install_fake_pyspark(
+        monkeypatch,
+        active_session=object(),
+        loaded_uris=loaded_uris,
+        load_error=RuntimeError("boom"),
+    )
+
+    stock_calls: list[str] = []
+
+    def fake_stock(
+        model_uri: str,
+        dfs_tmpdir: str | None = None,
+        dst_path: str | None = None,
+    ) -> str:
+        stock_calls.append(model_uri)
+        return "stock-fallback"
+
+    fake_mod = _make_patched_spark(fake_stock)
+
+    with caplog.at_level(logging.WARNING):
+        result = fake_mod.load_model("gs://my-bucket/model")
+
+    assert result == "stock-fallback"
+    assert stock_calls == ["gs://my-bucket/model"]
+    assert "falling back to stock mlflow.spark.load_model" in caplog.text
+
+
+def test_patch_spark_idempotent_and_resettable() -> None:
+    """patch_spark is idempotent and reset_spark_hooks_for_testing restores original."""
+
+    def orig_load(
+        model_uri: str,
+        dfs_tmpdir: str | None = None,
+        dst_path: str | None = None,
+    ) -> str:
+        return model_uri
+
+    fake_mod = types.ModuleType("mlflow.spark")
+    fake_mod.load_model = orig_load  # type: ignore[attr-defined]
+
+    hooks.patch_spark(fake_mod)
+    first_wrapped = fake_mod.load_model
+    assert hooks.is_patched(first_wrapped)
+
+    hooks.patch_spark(fake_mod)
+    assert fake_mod.load_model is first_wrapped
+
+    hooks.reset_spark_hooks_for_testing()
+    assert fake_mod.load_model is orig_load
