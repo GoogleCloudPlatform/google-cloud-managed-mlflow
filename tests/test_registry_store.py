@@ -352,7 +352,10 @@ def test_rewrite_delete_model_version_empty_body() -> None:
         mock_http.assert_called_once()
         _, kwargs = mock_http.call_args
         assert kwargs["method"] == "DELETE"
-        assert kwargs["endpoint"] == "/api/2.0/mlflow/model-versions/delete"
+        assert (
+            kwargs["endpoint"]
+            == "/registeredModels/model_1/api/2.0/mlflow/model-versions/delete"
+        )
         assert kwargs["params"] == {"name": "model_1", "version": "3"}
         assert "json" not in kwargs
 
@@ -370,7 +373,10 @@ def test_rewrite_delete_registered_model_tag_empty_body() -> None:
         mock_http.assert_called_once()
         _, kwargs = mock_http.call_args
         assert kwargs["method"] == "DELETE"
-        assert kwargs["endpoint"] == "/api/2.0/mlflow/registered-models/delete-tag"
+        assert (
+            kwargs["endpoint"]
+            == "/registeredModels/model_1/api/2.0/mlflow/registered-models/delete-tag"
+        )
         assert kwargs["params"] == {"name": "model_1", "tag_key": "tag1"}
         assert "json" not in kwargs
 
@@ -388,7 +394,10 @@ def test_rewrite_delete_model_version_tag_empty_body() -> None:
         mock_http.assert_called_once()
         _, kwargs = mock_http.call_args
         assert kwargs["method"] == "DELETE"
-        assert kwargs["endpoint"] == "/api/2.0/mlflow/model-versions/delete-tag"
+        assert (
+            kwargs["endpoint"]
+            == "/registeredModels/model_1/api/2.0/mlflow/model-versions/delete-tag"
+        )
         assert kwargs["params"] == {
             "name": "model_1",
             "version": "2",
@@ -410,7 +419,10 @@ def test_rewrite_delete_registered_model_alias_empty_body() -> None:
         mock_http.assert_called_once()
         _, kwargs = mock_http.call_args
         assert kwargs["method"] == "DELETE"
-        assert kwargs["endpoint"] == "/api/2.0/mlflow/registered-models/alias"
+        assert (
+            kwargs["endpoint"]
+            == "/registeredModels/model_1/api/2.0/mlflow/registered-models/alias"
+        )
         assert kwargs["params"] == {"name": "model_1", "alias": "champion"}
         assert "json" not in kwargs
 
@@ -437,7 +449,10 @@ def test_rewrite_create_model_version_injects_source_namespace() -> None:
         mock_http.assert_called_once()
         _, kwargs = mock_http.call_args
         assert kwargs["method"] == "POST"
-        assert kwargs["endpoint"] == "/api/2.0/mlflow/model-versions/create"
+        assert (
+            kwargs["endpoint"]
+            == "/registeredModels/model_1/api/2.0/mlflow/model-versions/create"
+        )
         assert kwargs["json"]["source_namespace"] == _CANONICAL_NS_NAME
         assert kwargs["json"]["source"] == "gs://bucket/model"
         assert "params" not in kwargs
@@ -546,7 +561,10 @@ def test_rewrite_other_methods_post_uses_body() -> None:
         mock_http.assert_called_once()
         _, kwargs = mock_http.call_args
         assert kwargs["method"] == "POST"
-        assert kwargs["endpoint"] == "/api/2.0/mlflow/registered-models/set-tag"
+        assert (
+            kwargs["endpoint"]
+            == "/registeredModels/m1/api/2.0/mlflow/registered-models/set-tag"
+        )
         assert kwargs["json"] == {"name": "m1", "key": "k", "value": "v"}
         assert "params" not in kwargs
 
@@ -1012,7 +1030,7 @@ def test_create_model_version_honors_explicit_source_namespace() -> None:
         model_registry_pb2.CreateModelVersion,
         payload,
     )
-    assert ep == "/api/2.0/mlflow/model-versions/create"
+    assert ep == "/registeredModels/my-model/api/2.0/mlflow/model-versions/create"
     assert method == "POST"
     assert body is not None
     assert (
@@ -1193,9 +1211,12 @@ def test_namespace_as_registry_error_unparseable_uri_uses_v1alpha_example() -> N
 
 def test_wire_dispatch_additional_registry_rpcs() -> None:
     store = GcpModelRegistryRestStore(_GCP_REGISTRY_URI)
+    v1alpha_store = GcpModelRegistryRestStore(
+        _GCP_REGISTRY_URI.replace("/v1/", "/v1alpha/")
+    )
 
-    # 1. RenameRegisteredModel
-    ep, method, params, body = store._dispatch_request(
+    # 1. RenameRegisteredModel (v1alpha only; disabled on v1beta/v1)
+    ep, method, params, body = v1alpha_store._dispatch_request(
         "RenameRegisteredModel",
         model_registry_pb2.RenameRegisteredModel,
         {"name": "old-name", "new_name": "new-name"},
@@ -1210,7 +1231,7 @@ def test_wire_dispatch_additional_registry_rpcs() -> None:
         model_registry_pb2.TransitionModelVersionStage,
         {"name": "m1", "version": "1", "stage": "Production"},
     )
-    assert ep == "/api/2.0/mlflow/model-versions/transition-stage"
+    assert ep == "/registeredModels/m1/api/2.0/mlflow/model-versions/transition-stage"
     assert method == "POST"
     assert body == {"name": "m1", "version": "1", "stage": "Production"}
 
@@ -1220,7 +1241,7 @@ def test_wire_dispatch_additional_registry_rpcs() -> None:
         model_registry_pb2.GetModelVersionByAlias,
         {"name": "m1", "alias": "champion"},
     )
-    assert ep == "/api/2.0/mlflow/registered-models/alias"
+    assert ep == "/registeredModels/m1/api/2.0/mlflow/registered-models/alias"
     assert method == "GET"
     assert params == {"name": "m1", "alias": "champion"}
 
@@ -1230,7 +1251,7 @@ def test_wire_dispatch_additional_registry_rpcs() -> None:
         model_registry_pb2.SetRegisteredModelAlias,
         {"name": "m1", "alias": "champion", "version": "1"},
     )
-    assert ep == "/api/2.0/mlflow/registered-models/alias"
+    assert ep == "/registeredModels/m1/api/2.0/mlflow/registered-models/alias"
     assert method == "POST"
     assert body == {"name": "m1", "alias": "champion", "version": "1"}
 
@@ -1240,7 +1261,7 @@ def test_wire_dispatch_additional_registry_rpcs() -> None:
         model_registry_pb2.DeleteRegisteredModelAlias,
         {"name": "m1", "alias": "champion"},
     )
-    assert ep == "/api/2.0/mlflow/registered-models/alias"
+    assert ep == "/registeredModels/m1/api/2.0/mlflow/registered-models/alias"
     assert method == "DELETE"
     assert params == {"name": "m1", "alias": "champion"}
 
@@ -1250,7 +1271,7 @@ def test_wire_dispatch_additional_registry_rpcs() -> None:
         model_registry_pb2.GetModelVersionDownloadUri,
         {"name": "m1", "version": "1"},
     )
-    assert ep == "/api/2.0/mlflow/model-versions/get-download-uri"
+    assert ep == "/registeredModels/m1/api/2.0/mlflow/model-versions/get-download-uri"
     assert method == "GET"
     assert params == {"name": "m1", "version": "1"}
 
@@ -1260,7 +1281,7 @@ def test_wire_dispatch_additional_registry_rpcs() -> None:
         model_registry_pb2.UpdateModelVersion,
         {"name": "m1", "version": "1", "description": "v1 desc"},
     )
-    assert ep == "/api/2.0/mlflow/model-versions/update"
+    assert ep == "/registeredModels/m1/api/2.0/mlflow/model-versions/update"
     assert method == "PATCH"
     assert body == {"name": "m1", "version": "1", "description": "v1 desc"}
 
@@ -1270,7 +1291,9 @@ def test_wire_dispatch_additional_registry_rpcs() -> None:
         model_registry_pb2.GetLatestVersions,
         {"name": "m1", "stages": ["Production"]},
     )
-    assert ep == "/api/2.0/mlflow/registered-models/get-latest-versions"
+    assert ep == (
+        "/registeredModels/m1/api/2.0/mlflow/registered-models/get-latest-versions"
+    )
     assert method in ("GET", "POST")
 
 
@@ -1306,3 +1329,141 @@ def test_normalize_registry_response_assigns_subdicts_back() -> None:
     assert "registered_model" in normalized_rm
     assert normalized_rm["registered_model"]["name"] == "m1"
     assert normalized_rm["registered_model"]["creation_timestamp"] == 2000
+
+
+@pytest.mark.parametrize(
+    ("api_version", "expected_prefix"),
+    [
+        ("v1alpha", ""),
+        ("v1beta", "/registeredModels/my%20model"),
+        ("v1", "/registeredModels/my%20model"),
+    ],
+)
+def test_version_aware_routing_for_14_single_model_rpcs(
+    api_version: str, expected_prefix: str
+) -> None:
+    """Verify all 14 single-model RPCs route under registeredModels/* in v1beta/v1."""
+    reg_uri = (
+        f"https://mlflow.googleapis.com/{api_version}/projects/my-proj/"
+        "locations/us-central1/registries/reg-1"
+    )
+    ns_uri = (
+        f"https://mlflow.googleapis.com/{api_version}/projects/my-proj/"
+        "locations/us-central1/namespaces/ns-1"
+    )
+    store = build_registry_store(reg_uri, tracking_uri=ns_uri)
+    model_name = "my model"
+
+    cases: list[tuple[Any, dict[str, Any], str]] = [
+        (
+            model_registry_pb2.CreateModelVersion,
+            {"name": model_name, "source": "gs://b/m"},
+            "/api/2.0/mlflow/model-versions/create",
+        ),
+        (
+            model_registry_pb2.GetModelVersion,
+            {"name": model_name, "version": "1"},
+            "/api/2.0/mlflow/model-versions/get",
+        ),
+        (
+            model_registry_pb2.UpdateModelVersion,
+            {"name": model_name, "version": "1", "description": "d"},
+            "/api/2.0/mlflow/model-versions/update",
+        ),
+        (
+            model_registry_pb2.DeleteModelVersion,
+            {"name": model_name, "version": "1"},
+            "/api/2.0/mlflow/model-versions/delete",
+        ),
+        (
+            model_registry_pb2.GetLatestVersions,
+            {"name": model_name},
+            "/api/2.0/mlflow/registered-models/get-latest-versions",
+        ),
+        (
+            model_registry_pb2.TransitionModelVersionStage,
+            {"name": model_name, "version": "1", "stage": "Staging"},
+            "/api/2.0/mlflow/model-versions/transition-stage",
+        ),
+        (
+            model_registry_pb2.GetModelVersionDownloadUri,
+            {"name": model_name, "version": "1"},
+            "/api/2.0/mlflow/model-versions/get-download-uri",
+        ),
+        (
+            model_registry_pb2.SetRegisteredModelTag,
+            {"name": model_name, "key": "k", "value": "v"},
+            "/api/2.0/mlflow/registered-models/set-tag",
+        ),
+        (
+            model_registry_pb2.DeleteRegisteredModelTag,
+            {"name": model_name, "key": "k"},
+            "/api/2.0/mlflow/registered-models/delete-tag",
+        ),
+        (
+            model_registry_pb2.SetModelVersionTag,
+            {"name": model_name, "version": "1", "key": "k", "value": "v"},
+            "/api/2.0/mlflow/model-versions/set-tag",
+        ),
+        (
+            model_registry_pb2.DeleteModelVersionTag,
+            {"name": model_name, "version": "1", "key": "k"},
+            "/api/2.0/mlflow/model-versions/delete-tag",
+        ),
+        (
+            model_registry_pb2.SetRegisteredModelAlias,
+            {"name": model_name, "alias": "prod", "version": "1"},
+            "/api/2.0/mlflow/registered-models/alias",
+        ),
+        (
+            model_registry_pb2.DeleteRegisteredModelAlias,
+            {"name": model_name, "alias": "prod"},
+            "/api/2.0/mlflow/registered-models/alias",
+        ),
+        (
+            model_registry_pb2.GetModelVersionByAlias,
+            {"name": model_name, "alias": "prod"},
+            "/api/2.0/mlflow/registered-models/alias",
+        ),
+    ]
+
+    for api, payload, suffix in cases:
+        endpoint, _, _, _ = store._dispatch_request(api.__name__, api, dict(payload))
+        assert endpoint == f"{expected_prefix}{suffix}", (
+            f"{api_version} {api.__name__}: got {endpoint}"
+        )
+
+    # Cross-model search RPCs always stay Registry-scoped.
+    for search_api, expected_path in [
+        (
+            model_registry_pb2.SearchRegisteredModels,
+            "/api/2.0/mlflow/registered-models/search",
+        ),
+        (
+            model_registry_pb2.SearchModelVersions,
+            "/api/2.0/mlflow/model-versions/search",
+        ),
+    ]:
+        endpoint, _, _, _ = store._dispatch_request(
+            search_api.__name__, search_api, {"filter": ""}
+        )
+        assert endpoint == expected_path
+
+
+@pytest.mark.parametrize("api_version", ["v1beta", "v1"])
+def test_rename_registered_model_disabled_on_v1beta_and_v1(
+    api_version: str,
+) -> None:
+    """Verify RenameRegisteredModel raises NOT_IMPLEMENTED on v1beta and v1."""
+    reg_uri = (
+        f"https://mlflow.googleapis.com/{api_version}/projects/my-proj/"
+        "locations/us-central1/registries/reg-1"
+    )
+    store = build_registry_store(reg_uri)
+    with pytest.raises(MlflowException) as exc_info:
+        store._dispatch_request(
+            "RenameRegisteredModel",
+            model_registry_pb2.RenameRegisteredModel,
+            {"name": "model-a", "new_name": "model-b"},
+        )
+    assert exc_info.value.error_code == "NOT_IMPLEMENTED"
