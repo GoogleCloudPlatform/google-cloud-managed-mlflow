@@ -55,7 +55,7 @@ from google_cloud_managed_mlflow.auth import validate_transport_security
 _logger = logging.getLogger(__name__)
 
 _PATH_PATTERN = re.compile(
-    r"^/(?P<api_version>v1alpha|v1)"
+    r"^/(?P<api_version>v1alpha|v1beta|v1)"
     r"/projects/(?P<project>[^/]+)"
     r"/locations/(?P<location>[^/]+)"
     r"/(?P<resource_type>namespaces|registries)"
@@ -267,8 +267,8 @@ def parse_gcp_uri(uri: str) -> ParsedGcpUri:
     if not match:
         raise MlflowException(
             f"Invalid Google Cloud resource URI path '{parsed.path}'. "
-            "Expected format: /(v1alpha|v1)/projects/{project}/locations/{location}/"
-            "{namespaces|registries}/{id}",
+            "Expected format: /(v1alpha|v1beta|v1)/projects/{project}/locations/"
+            "{location}/{namespaces|registries}/{id}",
             error_code=INVALID_PARAMETER_VALUE,
         )
 

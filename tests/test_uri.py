@@ -1584,3 +1584,36 @@ def test_raise_for_aip193_error_info_reason_malformed_details() -> None:
         raise_for_aip193_error(resp_items)
     assert exc_info.value.error_info_reason is None
     assert exc_info.value.error_code == ErrorCode.Name(INVALID_STATE)
+
+
+@pytest.mark.parametrize("api_version", ["v1alpha", "v1beta", "v1"])
+def test_parse_and_classify_v1beta_tracking_and_registry_uris(
+    api_version: str,
+) -> None:
+    """Verify v1alpha, v1beta, and v1 URIs parse and classify consistently."""
+    ns_uri = (
+        f"https://mlflow.googleapis.com/{api_version}/projects/my-proj/"
+        "locations/us-central1/namespaces/ns-1"
+    )
+    reg_uri = (
+        f"https://mlflow.googleapis.com/{api_version}/projects/my-proj/"
+        "locations/us-central1/registries/reg-1"
+    )
+
+    assert is_gcp_mlflow_uri(ns_uri) is True
+    assert is_gcp_tracking_uri(ns_uri) is True
+    assert is_gcp_registry_uri(ns_uri) is False
+
+    assert is_gcp_mlflow_uri(reg_uri) is True
+    assert is_gcp_registry_uri(reg_uri) is True
+    assert is_gcp_tracking_uri(reg_uri) is False
+
+    parsed_ns = parse_gcp_uri(ns_uri)
+    assert parsed_ns.api_version == api_version
+    assert parsed_ns.is_namespace is True
+    assert parsed_ns.resource_url == ns_uri
+
+    parsed_reg = parse_gcp_uri(reg_uri)
+    assert parsed_reg.api_version == api_version
+    assert parsed_reg.is_registry is True
+    assert parsed_reg.resource_url == reg_uri

@@ -294,6 +294,28 @@ _BODYLESS_DELETE_APIS = frozenset(
     }
 )
 
+# Single-model Registry RPCs that move from `{registry}/api/2.0/mlflow/...` in
+# v1alpha to `{registry}/registeredModels/{model}/api/2.0/mlflow/...` in v1beta
+# and v1 to enable static per-RegisteredModel Cloud IAM.
+_MODEL_SCOPED_REGISTRY_APIS = frozenset(
+    {
+        "CreateModelVersion",
+        "GetModelVersion",
+        "UpdateModelVersion",
+        "DeleteModelVersion",
+        "GetLatestVersions",
+        "TransitionModelVersionStage",
+        "GetModelVersionDownloadUri",
+        "SetRegisteredModelTag",
+        "DeleteRegisteredModelTag",
+        "SetModelVersionTag",
+        "DeleteModelVersionTag",
+        "SetRegisteredModelAlias",
+        "DeleteRegisteredModelAlias",
+        "GetModelVersionByAlias",
+    }
+)
+
 _TIMESTAMP_FIELDS: dict[str, tuple[str, ...]] = {
     "creation_timestamp": ("createTime", "create_time", "creationTimestamp"),
     "last_updated_timestamp": (
@@ -699,6 +721,15 @@ def _build_registry_store_class() -> type[Any]:
                 error_code=INVALID_PARAMETER_VALUE,
             )
 
+        def _uses_model_scoped_paths(self) -> bool:
+            return self.parsed_registry_uri.api_version in ("v1beta", "v1")
+
+        def _model_scoped_prefix(self, payload: dict[str, Any]) -> str:
+            if not self._uses_model_scoped_paths():
+                return ""
+            quoted_name = _sanitize_and_quote_model_name(payload.get("name"))
+            return f"/registeredModels/{quoted_name}"
+
         def _dispatch_delete_endpoint(
             self, api_name: str, payload: dict[str, Any]
         ) -> tuple[str, dict[str, Any] | None]:
@@ -707,6 +738,11 @@ def _build_registry_store_class() -> type[Any]:
             name = _extract_clean_model_name(raw_name) or raw_name
             if api_name == "DeleteRegisteredModel":
                 return f"/registeredModels/{quoted_name}", None
+            model_prefix = (
+                f"/registeredModels/{quoted_name}"
+                if self._uses_model_scoped_paths()
+                else ""
+            )
             if api_name == "DeleteModelVersion":
                 version = payload.get("version")
                 if version is None:
@@ -715,7 +751,7 @@ def _build_registry_store_class() -> type[Any]:
                         error_code=INVALID_PARAMETER_VALUE,
                     )
                 return (
-                    "/api/2.0/mlflow/model-versions/delete",
+                    f"{model_prefix}/api/2.0/mlflow/model-versions/delete",
                     {"name": name, "version": str(version)},
                 )
             if api_name == "DeleteRegisteredModelTag":
@@ -726,7 +762,7 @@ def _build_registry_store_class() -> type[Any]:
                         error_code=INVALID_PARAMETER_VALUE,
                     )
                 return (
-                    "/api/2.0/mlflow/registered-models/delete-tag",
+                    f"{model_prefix}/api/2.0/mlflow/registered-models/delete-tag",
                     {"name": name, "tag_key": tag_key},
                 )
             if api_name == "DeleteModelVersionTag":
@@ -743,7 +779,7 @@ def _build_registry_store_class() -> type[Any]:
                         error_code=INVALID_PARAMETER_VALUE,
                     )
                 return (
-                    "/api/2.0/mlflow/model-versions/delete-tag",
+                    f"{model_prefix}/api/2.0/mlflow/model-versions/delete-tag",
                     {
                         "name": name,
                         "version": str(version),
@@ -758,7 +794,7 @@ def _build_registry_store_class() -> type[Any]:
                         error_code=INVALID_PARAMETER_VALUE,
                     )
                 return (
-                    "/api/2.0/mlflow/registered-models/alias",
+                    f"{model_prefix}/api/2.0/mlflow/registered-models/alias",
                     {"name": name, "alias": alias},
                 )
             raise ValueError(f"Unsupported delete API: {api_name}")
@@ -827,12 +863,22 @@ def _build_registry_store_class() -> type[Any]:
                 else:
                     payload.pop("filter", None)
 
+            if api_name == "RenameRegisteredModel" and self._uses_model_scoped_paths():
+                from mlflow.protos.databricks_pb2 import NOT_IMPLEMENTED
+
+                raise MlflowException(
+                    "Renaming registered models is not supported on "
+                    f"{self.parsed_registry_uri.api_version} registries.",
+                    error_code=NOT_IMPLEMENTED,
+                )
+
             if api_name == "CreateModelVersion":
                 payload["source_namespace"] = self._resolve_source_namespace(
                     explicit_namespace=payload.get("source_namespace")
                 )
+                model_prefix = self._model_scoped_prefix(payload)
                 return (
-                    "/api/2.0/mlflow/model-versions/create",
+                    f"{model_prefix}/api/2.0/mlflow/model-versions/create",
                     "POST",
                     None,
                     payload,
@@ -845,7 +891,10 @@ def _build_registry_store_class() -> type[Any]:
                 endpoint_sub, orig_method = rest_store_mod._METHOD_TO_INFO[api]
             if not endpoint_sub.startswith("/"):
                 endpoint_sub = f"/{endpoint_sub}"
-            endpoint = endpoint_sub
+            if api_name in _MODEL_SCOPED_REGISTRY_APIS:
+                endpoint = f"{self._model_scoped_prefix(payload)}{endpoint_sub}"
+            else:
+                endpoint = endpoint_sub
             if orig_method == "GET":
                 return endpoint, "GET", payload, None
             return endpoint, orig_method, None, payload

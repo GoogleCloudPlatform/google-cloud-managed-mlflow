@@ -102,6 +102,9 @@ _GCP_TRACKING_URI = (
 _GCP_REGISTRY_URI = (
     "https://mlflow.googleapis.com/v1/projects/p1/locations/l1/registries/r1"
 )
+_V1ALPHA_REGISTRY_URI = (
+    "https://mlflow.googleapis.com/v1alpha/projects/p1/locations/l1/registries/r1"
+)
 _CANONICAL_MODEL_URL = f"{_GCP_REGISTRY_URI}/registeredModels/m1"
 _MODEL_STORAGE_DL_URI = "gs://bkt/registeredModels/uid-m1/versions/1"
 _EXP_2099 = "2099-01-01T00:00:00Z"
@@ -1181,27 +1184,30 @@ class TestRegisteredModelCabAndCache:
             lookup_registered_model_for_gcs_uri(f"{v1_uri}/../../v2")
 
     def test_cache_eviction_and_lru_lifecycle(self) -> None:
-        store = _build_registry_store_class()(_GCP_REGISTRY_URI)
+        # Uses v1alpha URI because RenameRegisteredModel is disabled on v1beta/v1.
+        reg_uri = _V1ALPHA_REGISTRY_URI
+        canonical_model_url = f"{reg_uri}/registeredModels/m1"
+        store = _build_registry_store_class()(reg_uri)
         store.get_host_creds = mock.MagicMock()
 
         v1 = "gs://bkt/registeredModels/uid-m1/versions/1"
         v2 = "gs://bkt/registeredModels/uid-m1/versions/2"
-        record_registered_model_download_uri(v1, _GCP_REGISTRY_URI, "m1")
-        record_registered_model_download_uri(v2, _GCP_REGISTRY_URI, "m1")
-        _MODEL_RESOURCE_NAME_CACHE[(_GCP_REGISTRY_URI, "m1")] = _CANONICAL_MODEL_URL
+        record_registered_model_download_uri(v1, reg_uri, "m1")
+        record_registered_model_download_uri(v2, reg_uri, "m1")
+        _MODEL_RESOURCE_NAME_CACHE[(reg_uri, "m1")] = canonical_model_url
 
         # evict_cached_model_resource_url does NOT wipe download URIs
-        evict_cached_model_resource_url(_GCP_REGISTRY_URI, "m1")
-        assert (_GCP_REGISTRY_URI, "m1") not in _MODEL_RESOURCE_NAME_CACHE
+        evict_cached_model_resource_url(reg_uri, "m1")
+        assert (reg_uri, "m1") not in _MODEL_RESOURCE_NAME_CACHE
         assert len(_DOWNLOAD_URI_MODEL_MAP) == 2
 
         # Invalidate wipes both
-        invalidate_registered_model_resource_url(_GCP_REGISTRY_URI, "m1")
+        invalidate_registered_model_resource_url(reg_uri, "m1")
         assert not _DOWNLOAD_URI_MODEL_MAP
 
         # Re-populate
-        record_registered_model_download_uri(v1, _GCP_REGISTRY_URI, "m1")
-        _MODEL_RESOURCE_NAME_CACHE[(_GCP_REGISTRY_URI, "m1")] = _CANONICAL_MODEL_URL
+        record_registered_model_download_uri(v1, reg_uri, "m1")
+        _MODEL_RESOURCE_NAME_CACHE[(reg_uri, "m1")] = canonical_model_url
 
         # Failed CreateRegisteredModel on 409 does NOT wipe caches
         with (
@@ -1212,7 +1218,7 @@ class TestRegisteredModelCabAndCache:
             pytest.raises(MlflowException),
         ):
             store.create_registered_model("m1")
-        assert (_GCP_REGISTRY_URI, "m1") in _MODEL_RESOURCE_NAME_CACHE
+        assert (reg_uri, "m1") in _MODEL_RESOURCE_NAME_CACHE
         assert len(_DOWNLOAD_URI_MODEL_MAP) == 1
 
         # Self-rename does not wipe or corrupt caches
@@ -1220,16 +1226,16 @@ class TestRegisteredModelCabAndCache:
             rename_registered_model_cache_entries,
         )
 
-        rename_registered_model_cache_entries(_GCP_REGISTRY_URI, "m1", "m1")
+        rename_registered_model_cache_entries(reg_uri, "m1", "m1")
         pl_self = {
-            "name": f"{_GCP_REGISTRY_URI}/registeredModels/m1",
+            "name": f"{reg_uri}/registeredModels/m1",
             "displayName": "m1",
         }
         with mock.patch(
             "mlflow.utils.rest_utils.http_request", return_value=_json_resp(pl_self)
         ):
             store.rename_registered_model("m1", "m1")
-        assert (_GCP_REGISTRY_URI, "m1") in _MODEL_RESOURCE_NAME_CACHE
+        assert (reg_uri, "m1") in _MODEL_RESOURCE_NAME_CACHE
         assert len(_DOWNLOAD_URI_MODEL_MAP) == 1
 
         # RenameRegisteredModel with GCP resource format updates caches to m2
@@ -1241,8 +1247,8 @@ class TestRegisteredModelCabAndCache:
             "mlflow.utils.rest_utils.http_request", return_value=_json_resp(pl2)
         ):
             store.rename_registered_model("m1", "m2")
-        assert (_GCP_REGISTRY_URI, "m1") not in _MODEL_RESOURCE_NAME_CACHE
-        assert (_GCP_REGISTRY_URI, "m2") in _MODEL_RESOURCE_NAME_CACHE
+        assert (reg_uri, "m1") not in _MODEL_RESOURCE_NAME_CACHE
+        assert (reg_uri, "m2") in _MODEL_RESOURCE_NAME_CACHE
         hit_m2 = lookup_registered_model_for_gcs_uri(f"{v1}/w.bin")
         assert hit_m2 is not None and hit_m2.model_name == "m2"
 
@@ -1252,25 +1258,25 @@ class TestRegisteredModelCabAndCache:
         ):
             store.delete_registered_model("m1")
         assert not _DOWNLOAD_URI_MODEL_MAP
-        assert (_GCP_REGISTRY_URI, "m2") not in _MODEL_RESOURCE_NAME_CACHE
+        assert (reg_uri, "m2") not in _MODEL_RESOURCE_NAME_CACHE
 
         # LRU bounds test
         for i in range(1025):
             record_registered_model_download_uri(
-                f"gs://bkt/registeredModels/m/versions/{i}", _GCP_REGISTRY_URI, f"m{i}"
+                f"gs://bkt/registeredModels/m/versions/{i}", reg_uri, f"m{i}"
             )
             with _MODEL_RESOURCE_NAME_CACHE_LOCK:
                 _lru_put(
                     _MODEL_RESOURCE_NAME_CACHE,
-                    (_GCP_REGISTRY_URI, f"m{i}"),
-                    f"{_GCP_REGISTRY_URI}/m{i}",
+                    (reg_uri, f"m{i}"),
+                    f"{reg_uri}/m{i}",
                     1024,
                 )
         assert (
             len(_MODEL_RESOURCE_NAME_CACHE) <= 1024
             and len(_DOWNLOAD_URI_MODEL_MAP) <= 1024
         )
-        assert (_GCP_REGISTRY_URI, "m0") not in _MODEL_RESOURCE_NAME_CACHE
+        assert (reg_uri, "m0") not in _MODEL_RESOURCE_NAME_CACHE
 
     def test_oss_mlflow_download_and_list_artifacts_versions_correlation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1404,19 +1410,21 @@ class TestRegisteredModelCabAndCache:
         assert "registries" in str(exc_info2.value)
 
     def test_ambiguous_rename_and_not_found_eviction(self) -> None:
+        # Uses v1alpha URI because RenameRegisteredModel is disabled on v1beta/v1.
+        reg_uri = _V1ALPHA_REGISTRY_URI
         store_cls = _build_registry_store_class()
-        store = store_cls(_GCP_REGISTRY_URI)
+        store = store_cls(reg_uri)
 
         old_uri = "gs://bkt/registeredModels/uid-old/versions/1"
         new_uri = "gs://bkt/registeredModels/uid-new/versions/1"
-        record_registered_model_download_uri(old_uri, _GCP_REGISTRY_URI, "m1_old")
-        record_registered_model_download_uri(new_uri, _GCP_REGISTRY_URI, "m1_new")
+        record_registered_model_download_uri(old_uri, reg_uri, "m1_old")
+        record_registered_model_download_uri(new_uri, reg_uri, "m1_new")
         with _MODEL_RESOURCE_NAME_CACHE_LOCK:
-            _MODEL_RESOURCE_NAME_CACHE[(_GCP_REGISTRY_URI, "m1_old")] = (
-                f"{_GCP_REGISTRY_URI}/registeredModels/m1_old"
+            _MODEL_RESOURCE_NAME_CACHE[(reg_uri, "m1_old")] = (
+                f"{reg_uri}/registeredModels/m1_old"
             )
-            _MODEL_RESOURCE_NAME_CACHE[(_GCP_REGISTRY_URI, "m1_new")] = (
-                f"{_GCP_REGISTRY_URI}/registeredModels/m1_new"
+            _MODEL_RESOURCE_NAME_CACHE[(reg_uri, "m1_new")] = (
+                f"{reg_uri}/registeredModels/m1_new"
             )
 
         err_503 = _json_resp(
@@ -1427,23 +1435,23 @@ class TestRegisteredModelCabAndCache:
                 store.rename_registered_model(name="m1_old", new_name="m1_new")
 
         with _MODEL_RESOURCE_NAME_CACHE_LOCK:
-            assert (_GCP_REGISTRY_URI, "m1_old") not in _MODEL_RESOURCE_NAME_CACHE
-            assert (_GCP_REGISTRY_URI, "m1_new") not in _MODEL_RESOURCE_NAME_CACHE
+            assert (reg_uri, "m1_old") not in _MODEL_RESOURCE_NAME_CACHE
+            assert (reg_uri, "m1_new") not in _MODEL_RESOURCE_NAME_CACHE
         assert lookup_registered_model_for_gcs_uri(f"{old_uri}/model.pkl") is None
         assert lookup_registered_model_for_gcs_uri(f"{new_uri}/model.pkl") is None
 
         uri_del = "gs://bkt/registeredModels/uid-del/versions/1"
-        record_registered_model_download_uri(uri_del, _GCP_REGISTRY_URI, "m_del")
+        record_registered_model_download_uri(uri_del, reg_uri, "m_del")
         assert lookup_registered_model_for_gcs_uri(f"{uri_del}/model.pkl") is not None
 
         del_resp = _json_resp({"registeredModels": []})
         with mock.patch("requests.Session.get", return_value=del_resp):
             with pytest.raises(MlflowException) as exc_info:
-                resolve_registered_model_resource_url(_GCP_REGISTRY_URI, "m_del")
+                resolve_registered_model_resource_url(reg_uri, "m_del")
             assert exc_info.value.error_code == ErrorCode.Name(RESOURCE_DOES_NOT_EXIST)
 
         with _MODEL_RESOURCE_NAME_CACHE_LOCK:
-            assert (_GCP_REGISTRY_URI, "m_del") not in _MODEL_RESOURCE_NAME_CACHE
+            assert (reg_uri, "m_del") not in _MODEL_RESOURCE_NAME_CACHE
         assert lookup_registered_model_for_gcs_uri(f"{uri_del}/model.pkl") is None
 
 
@@ -2074,12 +2082,14 @@ class TestRegisteredModelBoundaryEdgeCases:
                 repo_auto.log_artifact(str(f))
 
     def test_cold_cache_immutable_id_eviction_and_rename_null_model(self) -> None:
+        # Uses v1alpha URI because RenameRegisteredModel is disabled on v1beta/v1.
+        reg_uri = _V1ALPHA_REGISTRY_URI
         reset_cab_credentials_cache()
-        store = _build_registry_store_class()(_GCP_REGISTRY_URI)
+        store = _build_registry_store_class()(reg_uri)
         store.get_host_creds = mock.MagicMock()
 
         uri = "gs://bkt/registeredModels/uid-1/versions/1"
-        record_registered_model_download_uri(uri, _GCP_REGISTRY_URI, "display-a")
+        record_registered_model_download_uri(uri, reg_uri, "display-a")
         with _MODEL_RESOURCE_NAME_CACHE_LOCK:
             _MODEL_RESOURCE_NAME_CACHE.clear()
 
@@ -2091,7 +2101,7 @@ class TestRegisteredModelBoundaryEdgeCases:
         assert lookup_registered_model_for_gcs_uri(uri) is None
 
         # Cold-cache rename by immutable ID "uid-1" -> "display-b" migrates URIs
-        record_registered_model_download_uri(uri, _GCP_REGISTRY_URI, "display-a")
+        record_registered_model_download_uri(uri, reg_uri, "display-a")
         with _MODEL_RESOURCE_NAME_CACHE_LOCK:
             _MODEL_RESOURCE_NAME_CACHE.clear()
         with mock.patch(
@@ -2099,7 +2109,7 @@ class TestRegisteredModelBoundaryEdgeCases:
             return_value=_json_resp(
                 {
                     "registeredModel": {
-                        "name": f"{_GCP_REGISTRY_URI}/registeredModels/uid-1",
+                        "name": f"{reg_uri}/registeredModels/uid-1",
                         "displayName": "display-b",
                     }
                 }
@@ -2111,7 +2121,7 @@ class TestRegisteredModelBoundaryEdgeCases:
 
         # Cold-cache rename for non-CAB ID "my.model" -> "display-b" migrates URIs
         non_cab_uri = "gs://bkt/registeredModels/my.model/versions/1"
-        record_registered_model_download_uri(non_cab_uri, _GCP_REGISTRY_URI, "my.model")
+        record_registered_model_download_uri(non_cab_uri, reg_uri, "my.model")
         with _MODEL_RESOURCE_NAME_CACHE_LOCK:
             _MODEL_RESOURCE_NAME_CACHE.clear()
         with mock.patch(
@@ -2119,7 +2129,7 @@ class TestRegisteredModelBoundaryEdgeCases:
             return_value=_json_resp(
                 {
                     "registeredModel": {
-                        "name": f"{_GCP_REGISTRY_URI}/registeredModels/my.model",
+                        "name": f"{reg_uri}/registeredModels/my.model",
                         "displayName": "display-b",
                     }
                 }
@@ -2131,21 +2141,21 @@ class TestRegisteredModelBoundaryEdgeCases:
 
         # Warm display-name alias eviction on rename
         with _MODEL_RESOURCE_NAME_CACHE_LOCK:
-            _MODEL_RESOURCE_NAME_CACHE[(_GCP_REGISTRY_URI, "display-b")] = (
-                f"{_GCP_REGISTRY_URI}/registeredModels/uid-1"
+            _MODEL_RESOURCE_NAME_CACHE[(reg_uri, "display-b")] = (
+                f"{reg_uri}/registeredModels/uid-1"
             )
-            _MODEL_RESOURCE_NAME_CACHE[(_GCP_REGISTRY_URI, "uid-1")] = (
-                f"{_GCP_REGISTRY_URI}/registeredModels/uid-1"
+            _MODEL_RESOURCE_NAME_CACHE[(reg_uri, "uid-1")] = (
+                f"{reg_uri}/registeredModels/uid-1"
             )
         rename_registered_model_cache_entries(
-            _GCP_REGISTRY_URI,
+            reg_uri,
             "uid-1",
             "display-c",
-            canonical_resource_id=f"{_GCP_REGISTRY_URI}/registeredModels/uid-1",
+            canonical_resource_id=f"{reg_uri}/registeredModels/uid-1",
         )
         with _MODEL_RESOURCE_NAME_CACHE_LOCK:
-            assert (_GCP_REGISTRY_URI, "display-b") not in _MODEL_RESOURCE_NAME_CACHE
-            assert (_GCP_REGISTRY_URI, "display-c") in _MODEL_RESOURCE_NAME_CACHE
+            assert (reg_uri, "display-b") not in _MODEL_RESOURCE_NAME_CACHE
+            assert (reg_uri, "display-c") in _MODEL_RESOURCE_NAME_CACHE
 
         # RenameRegisteredModel with "registeredModel": None must not crash
         with mock.patch(
